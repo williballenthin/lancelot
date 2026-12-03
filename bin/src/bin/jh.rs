@@ -56,6 +56,22 @@ fn is_jump(insn: &dis::DecodedInstruction) -> bool {
     )
 }
 
+/// Is the address a candidate for string data?
+///
+/// The address must be in bytes from the file, not in uninitialized data or in the
+/// UNDEF section where the COFF loader puts extern symbols. The address must not be a
+/// decoded instruction, because prologues such as `push rbx; push rsi; push rdi` are
+/// printable ASCII. Executable sections can contain strings, for example in Delphi programs.
+fn is_string_candidate(ws: &dyn lancelot::workspace::Workspace, va: VA) -> bool {
+    let is_file_backed = ws.module().sections.iter().any(|section| {
+        section.virtual_range.contains(&va)
+            && section.permissions.intersects(Permissions::R)
+            && va - section.virtual_range.start < section.physical_range.end - section.physical_range.start
+    });
+
+    is_file_backed && ws.cfg().insns.insns_by_address.contains_key(&va).not()
+}
+
 fn extract_insn_features(
     ws: &dyn lancelot::workspace::Workspace,
     insn: &dis::DecodedInstruction,
@@ -155,7 +171,7 @@ fn extract_insn_features(
                 Ok(Some(dis::Target::Direct(va))) => va,
             };
 
-            if ws.module().probe_va(x, Permissions::R).not() {
+            if is_string_candidate(ws, x).not() {
                 continue;
             }
 
@@ -167,6 +183,10 @@ fn extract_insn_features(
                 let Ok(ptr) = ws.module().read_va_at_va(x) else {
                     continue;
                 };
+
+                if is_string_candidate(ws, ptr).not() {
+                    continue;
+                }
 
                 if let Ok(s) = ws.module().address_space.read_ascii(ptr, 4) {
                     strings.insert(s);
@@ -517,6 +537,59 @@ mod tests {
             }
             return Ok(sbuf);
         }
+    }
+
+    fn ar_entry(buf: &[u8], suffix: &str) -> Result<Vec<u8>> {
+        let mut ar = ar::Archive::new(buf);
+        while let Some(entry) = ar.next_entry() {
+            let mut entry = entry?;
+            let path = String::from_utf8(entry.header().identifier().to_vec())?.replace('\\', "/");
+            if path.ends_with(suffix) {
+                let mut sbuf = Vec::with_capacity(entry.header().size() as usize);
+                entry.read_to_end(&mut sbuf)?;
+                return Ok(sbuf);
+            }
+        }
+        Err(anyhow::anyhow!("archive entry not found: {}", suffix))
+    }
+
+    fn get_function_strings(buf: &[u8], function: &str) -> Result<BTreeSet<String>> {
+        let features = extract_buf_features(lancelot::workspace::config::empty(), buf)?;
+        let desc = features
+            .into_values()
+            .find(|desc| desc.name == function)
+            .ok_or_else(|| anyhow::anyhow!("function not found: {}", function))?;
+        Ok(desc.features.strings)
+    }
+
+    #[test]
+    fn strings_skip_code() -> Result<()> {
+        // these functions take the address of functions that start with x64 prologues,
+        // like `push r15; push r14; ...`, whose opcodes are printable ASCII: `AWAVAUATUWVSH`.
+        let buf = get_buf("cryptopp-oaep.obj");
+
+        assert_eq!(
+            get_function_strings(&buf, "_ZNK8CryptoPP9OAEP_Base5UnpadEPKhyPhRKNS_14NameValuePairsE")?,
+            BTreeSet::from(["EncodingParameters".to_string()])
+        );
+        assert_eq!(
+            get_function_strings(&buf, "_ZN8CryptoPP18HashTransformation15CalculateDigestEPhPKhy")?,
+            BTreeSet::new()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn strings_skip_externs() -> Result<()> {
+        // the COFF loader places extern symbols in the synthetic UNDEF section at 0x20242000,
+        // and fills each slot with its own address, so the slot at 0x2024207C contains `7C 20 24 20`: `| $ `.
+        let buf = get_buf("libcpmt.lib");
+        let buf = ar_entry(&buf, "/cerr.obj")?;
+
+        assert_eq!(get_function_strings(&buf, "??Bid@locale@std@@QAEIXZ")?, BTreeSet::new());
+
+        Ok(())
     }
 
     #[test]
