@@ -63,13 +63,9 @@ fn is_jump(insn: &dis::DecodedInstruction) -> bool {
 /// decoded instruction, because prologues such as `push rbx; push rsi; push rdi` are
 /// printable ASCII. Executable sections can contain strings, for example in Delphi programs.
 fn is_string_candidate(ws: &dyn lancelot::workspace::Workspace, va: VA) -> bool {
-    let is_file_backed = ws.module().sections.iter().any(|section| {
-        section.virtual_range.contains(&va)
-            && section.permissions.intersects(Permissions::R)
-            && va - section.virtual_range.start < section.physical_range.end - section.physical_range.start
-    });
-
-    is_file_backed && ws.cfg().insns.insns_by_address.contains_key(&va).not()
+    ws.module().probe_va(va, Permissions::R)
+        && ws.module().is_in_image(va)
+        && ws.cfg().insns.insns_by_address.contains_key(&va).not()
 }
 
 fn extract_insn_features(

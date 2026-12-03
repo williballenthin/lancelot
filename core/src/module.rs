@@ -108,14 +108,14 @@ impl Module {
     }
 
     /// Is the memory at the given VA backed by data in the module?
+    ///
+    /// This is false for the part of a section past its raw data,
+    /// such as uninitialized data or the region that UPX unpacks into.
     pub fn is_in_image(&self, offset: VA) -> bool {
-        if let Ok(file_offset) = self.file_offset(offset) {
-            self.sections
-                .iter()
-                .any(|section| section.physical_range.contains(&(file_offset as u64)))
-        } else {
-            false
-        }
+        self.sections.iter().any(|section| {
+            section.virtual_range.contains(&offset)
+                && offset - section.virtual_range.start < section.physical_range.end - section.physical_range.start
+        })
     }
 
     pub fn file_offset(&self, va: VA) -> Result<usize> {
