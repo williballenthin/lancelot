@@ -786,6 +786,28 @@ mod tests {
     }
 
     #[test]
+    fn is_in_image() -> Result<()> {
+        let buf = get_buf(Rsrc::CRYPTOPP_OAEP);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+
+        let text = get_section_by_name(&coff.module, ".text")
+            .unwrap()
+            .virtual_range
+            .clone();
+        assert!(coff.module.is_in_image(text.start));
+
+        // the synthetic UNDEF section has no raw data.
+        let undef = get_section_by_name(&coff.module, "UNDEF")
+            .unwrap()
+            .virtual_range
+            .clone();
+        assert!(!coff.module.is_in_image(undef.start));
+        assert!(!coff.module.is_in_image(undef.end - 1));
+
+        Ok(())
+    }
+
+    #[test]
     fn altsvc() -> Result<()> {
         let buf = get_buf(Rsrc::ALTSVC);
         let coff = crate::loader::coff::COFF::from_bytes(&buf)?;

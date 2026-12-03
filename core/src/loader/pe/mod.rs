@@ -472,4 +472,23 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn is_in_image() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        // .textbss: executable, no raw data.
+        assert!(!pe.module.is_in_image(0x1_4000_1000));
+        assert!(!pe.module.is_in_image(0x1_4001_0FFF));
+
+        // .rdata: raw data 0x8400..0xB600 at 0x140019000..0x14001C200,
+        // then zero padding up to the virtual end 0x14001D000.
+        assert!(pe.module.is_in_image(0x1_4001_9000));
+        assert!(pe.module.is_in_image(0x1_4001_C1FF));
+        assert!(!pe.module.is_in_image(0x1_4001_C200));
+        assert!(!pe.module.is_in_image(0x1_4001_CFFF));
+
+        Ok(())
+    }
 }
