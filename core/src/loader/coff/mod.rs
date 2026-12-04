@@ -160,6 +160,7 @@ fn load_coff_sections(
     obj: &object::File,
     base_address: VA,
     file_size: u64,
+    extern_count: usize,
 ) -> Result<(Vec<Section>, SectionMap), anyhow::Error> {
     let mut vstart = base_address;
     let mut sections = Vec::new();
@@ -197,11 +198,13 @@ fn load_coff_sections(
         .max()
         .unwrap_or(base_address);
 
+    let undef_size = util::align((extern_count * std::mem::size_of::<u32>()) as u64, PAGE_SIZE).max(PAGE_SIZE);
+
     sections.push(Section {
         physical_range: std::ops::Range { start: 0, end: 0 },
         virtual_range:  std::ops::Range {
             start: max_address,
-            end:   max_address + PAGE_SIZE,
+            end:   max_address + undef_size,
         },
         permissions:    Permissions::R,
         name:           "UNDEF".to_string(),
@@ -373,21 +376,17 @@ fn load_coff_extern_section(
     module: &mut Module,
     extern_names: BTreeSet<String>,
 ) -> Result<BTreeMap<String, u64>, anyhow::Error> {
-    let max_address = module
-        .sections
-        .iter()
-        .map(|section| util::align(section.virtual_range.end, PAGE_SIZE))
-        .max();
+    // load_coff_sections places UNDEF after all sections from the file.
+    let Some(undef) = module.sections.last() else {
+        return Err(COFFError::MalformedCOFFFile("no UNDEF section".to_string()).into());
+    };
 
-    let extern_section_size = util::align((extern_names.len() * std::mem::size_of::<u32>()) as u64, PAGE_SIZE);
-    assert!(extern_section_size <= PAGE_SIZE);
-
-    let extern_section_va = max_address.expect("no sections") - PAGE_SIZE;
-    let mut extern_page = [0u8; PAGE_SIZE as usize];
+    let extern_section_va = undef.virtual_range.start;
+    let mut extern_slots = vec![0u8; (undef.virtual_range.end - undef.virtual_range.start) as usize];
     for i in 0..extern_names.len() {
         let entry_offset = i * std::mem::size_of::<u32>();
         let entry_va = extern_section_va + entry_offset as u64;
-        extern_page[entry_offset..entry_offset + std::mem::size_of::<u32>()]
+        extern_slots[entry_offset..entry_offset + std::mem::size_of::<u32>()]
             .copy_from_slice(&(entry_va as u32).to_le_bytes());
     }
 
@@ -395,7 +394,7 @@ fn load_coff_extern_section(
         .address_space
         .relative
         .map
-        .write(extern_section_va - module.address_space.base_address, &extern_page)?;
+        .write(extern_section_va - module.address_space.base_address, &extern_slots)?;
 
     let externs = extern_names
         .into_iter()
@@ -746,13 +745,13 @@ fn load_coff(buf: &[u8]) -> Result<COFF> {
     let base_address = 0x2000_0000u64;
     debug!("coff: base address: {:#x}", base_address);
 
-    let (sections, section_map) = load_coff_sections(&obj, base_address, buf.len() as u64)?;
+    let extern_names = get_coff_extern_names(&obj);
+
+    let (sections, section_map) = load_coff_sections(&obj, base_address, buf.len() as u64, extern_names.len())?;
 
     let mut module = load_coff_module(buf, arch, base_address, sections)?;
 
     let symbols = get_coff_symbols(&obj, &module, &section_map);
-
-    let extern_names = get_coff_extern_names(&obj);
 
     let externs = load_coff_extern_section(&mut module, extern_names)?;
 
