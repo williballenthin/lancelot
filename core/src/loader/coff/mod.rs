@@ -87,7 +87,8 @@ const PAGE_SIZE: u64 = 0x1000;
 
 /// translate the given COFF section into a section.
 /// the section should be mapped starting at `vstart`.
-fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Section> {
+/// the physical range is clamped to the `file_size` bytes of the file.
+fn load_coff_section(section: &object::read::Section, vstart: VA, file_size: u64) -> Result<Section> {
     let section_name = String::from_utf8_lossy(section.name_bytes()?).into_owned();
     let trimmed_name = section_name.trim_end_matches('\u{0}').trim_end();
     let name = trimmed_name
@@ -136,8 +137,8 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
 
     let physical_range = if let Some((start, size)) = section.file_range() {
         std::ops::Range {
-            start,
-            end: start + size,
+            start: start.min(file_size),
+            end:   (start + size).min(file_size),
         }
     } else {
         std::ops::Range { start: 0, end: 0 }
@@ -151,7 +152,7 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
     })
 }
 
-fn load_coff_sections(obj: &object::File, base_address: VA) -> Result<Vec<Section>, anyhow::Error> {
+fn load_coff_sections(obj: &object::File, base_address: VA, file_size: u64) -> Result<Vec<Section>, anyhow::Error> {
     let mut vstart = base_address;
     let mut sections = Vec::new();
     for section in obj.sections() {
@@ -172,7 +173,7 @@ fn load_coff_sections(obj: &object::File, base_address: VA) -> Result<Vec<Sectio
             panic!("unexpected flags type");
         }
 
-        let section = load_coff_section(&section, vstart)?;
+        let section = load_coff_section(&section, vstart, file_size)?;
 
         vstart = util::align(section.virtual_range.end, PAGE_SIZE);
 
@@ -750,7 +751,7 @@ fn load_coff(buf: &[u8]) -> Result<COFF> {
     let base_address = 0x2000_0000u64;
     debug!("coff: base address: {:#x}", base_address);
 
-    let sections = load_coff_sections(&obj, base_address)?;
+    let sections = load_coff_sections(&obj, base_address, buf.len() as u64)?;
 
     let mut module = load_coff_module(buf, arch, base_address, sections)?;
 
@@ -788,6 +789,35 @@ mod tests {
         buf[0x110..0x114].copy_from_slice(&[0x00, 0x10, 0x00, 0x00]);
 
         assert!(crate::loader::coff::COFF::from_bytes(&buf).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_past_end_of_file() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+
+        // SizeOfRawData and PointerToRawData of the section header of .text$mn.
+        assert_eq!(&buf[0x114..0x11C], &[0xAE, 0x00, 0x00, 0x00, 0x38, 0x4B, 0x00, 0x00]);
+        buf[0x114..0x118].copy_from_slice(&[0x00, 0x00, 0x10, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+
+        // push ebp; mov ebp, esp; push 0xFFFFFFFF
+        assert_eq!(
+            coff.module.address_space.read_bytes(textmn, 5)?,
+            &[0x55, 0x8B, 0xEC, 0x6A, 0xFF]
+        );
+
+        // the raw data in the file ends 0xC8F bytes into the section.
+        let file_end = textmn + (buf.len() - 0x4B38) as u64;
+        assert!(coff.module.is_in_image(file_end - 1));
+        assert!(!coff.module.is_in_image(file_end));
+        assert_eq!(coff.module.address_space.read_u8(file_end)?, 0);
 
         Ok(())
     }
