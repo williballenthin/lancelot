@@ -102,7 +102,15 @@ fn get_pe(buf: &[u8]) -> Result<goblin::pe::PE<'_>> {
     // Windows loader tolerates, such as tiny.exe with its collapsed header
     // (PE header overlapping the DOS header). in strict mode (the default),
     // goblin 0.9.3+ rejects these.
-    let opts = goblin::pe::options::ParseOptions::default().with_parse_mode(goblin::pe::options::ParseMode::Permissive);
+    // lancelot reads only the headers, sections and exports from goblin,
+    // so do not let goblin parse imports, resources or certificates.
+    // goblin 0.10 has the switch for TLS data but does not read it.
+    let mut opts = goblin::pe::options::ParseOptions::default()
+        .with_parse_mode(goblin::pe::options::ParseMode::Permissive)
+        .with_parse_imports(false)
+        .with_parse_resources(false)
+        .with_parse_tls_data(false);
+    opts.parse_attribute_certificates = false;
     let pe = match goblin::pe::PE::parse_with_opts(buf, &opts) {
         Ok(pe) => pe,
         Err(e) => {
