@@ -162,6 +162,12 @@ impl InstructionIndex {
                 continue;
             }
 
+            if !module.is_in_image(va) {
+                // bytes that are not in the file, like the zero-filled end of a section, are not code.
+                log::debug!("cfg: not in image: {:#x}", va);
+                continue;
+            }
+
             // decode without operands first, which is faster.
             // most instructions only fall through, and only the others need their operands.
             let insn =
@@ -1373,6 +1379,31 @@ mod tests {
 
         assert!(insns.insns_by_address.contains_key(&0x401FFF));
         assert_eq!(insns.insns_by_address.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn fallthrough_past_raw_data() -> Result<()> {
+        // shrink the .text raw data of nop.exe from 0x5000 to 0x4000 bytes,
+        // so that RVA 0x5000-0x6000 of .text is zero-filled and not in the file.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1e0..0x1e4], &0x5000u32.to_le_bytes());
+        buf[0x1e0..0x1e4].copy_from_slice(&0x4000u32.to_le_bytes());
+        // put six NOPs at the end of the raw data, at RVA 0x4ffa.
+        assert_eq!(&buf[0x4ffa..0x5000], b"\x20\x75\x08\xA1\xC4\x88");
+        buf[0x4ffa..0x5000].copy_from_slice(&[0x90; 6]);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let mut insns: InstructionIndex = Default::default();
+        insns.build_index(&pe.module, 0x404ffa)?;
+
+        assert_eq!(insns.insns_by_address.len(), 6);
+        assert!(insns.insns_by_address.range(0x405000..).next().is_none());
+        assert_eq!(
+            insns.insns_by_address[&0x404fff].successors.as_slice(),
+            &[Flow::Fallthrough(0x405000)]
+        );
 
         Ok(())
     }
