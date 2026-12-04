@@ -153,6 +153,10 @@ fn read_unwind_info(pe: &PE, offset: VA) -> Result<UnwindInfo> {
     })
 }
 
+// the AMD64 unwinder stops after this many chained UNWIND_INFO structures.
+// ref: https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/src/coreclr/unwinder/amd64/unwinder.cpp#L409
+const UNWIND_CHAIN_LIMIT: usize = 32;
+
 /// Read the RUNTIME_FUNCTION at the given address and follow its chained
 /// UNWIND_INFO to the start of the function.
 /// Returns None for an entry filled with zeros.
@@ -173,7 +177,13 @@ fn read_function_start(pe: &PE, va: VA) -> Result<Option<VA>> {
     // keep following it until it reaches the "primary entry".
     let mut function_start = runtime_function.function_start;
     let mut unwind_info_address = runtime_function.unwind_info_address;
+    let mut chain_count = 0;
     while let UnwindInfoData::ChainedUnwindInfo(runtime_function) = unwind_info.data {
+        chain_count += 1;
+        if chain_count > UNWIND_CHAIN_LIMIT {
+            return Err(RuntimeFunctionError::InvalidUnwindInfo.into());
+        }
+
         debug!(
             "pdata: UNWIND_INFO@{:#x} chained to {:#x}",
             unwind_info_address, runtime_function.unwind_info_address
@@ -251,6 +261,36 @@ mod tests {
         assert_eq!(1800, fns.len());
 
         assert_eq!(fns[0], 0x180001010);
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_unwind_info_chain_cycle() -> Result<()> {
+        let buf = get_buf(Rsrc::K32);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let mut expected = crate::analysis::pe::runtime_functions::find_pe_runtime_functions(&pe)?;
+        assert_eq!(1800, expected.len());
+        // two RUNTIME_FUNCTIONs resolve to the function at 0x180001068:
+        // the second entry directly, and one more through a chained UNWIND_INFO.
+        assert_eq!(2, expected.iter().filter(|&&va| va == 0x180001068).count());
+        expected.retain(|&va| va != 0x180001068);
+
+        // the UNWIND_INFO of 0x180001068 is at file offset 0x86f10 (RVA 0x88910).
+        // set UNW_FLAG_CHAININFO, no unwind codes, and a chained RUNTIME_FUNCTION
+        // that points back to the same UNWIND_INFO.
+        let mut buf = buf;
+        assert_eq!(
+            &buf[0x86f10..0x86f20],
+            &[0x01, 0x1c, 0x0a, 0x00, 0x1c, 0x34, 0x12, 0x00, 0x1c, 0x92, 0x15, 0xf0, 0x13, 0xe0, 0x11, 0xd0][..]
+        );
+        buf[0x86f10..0x86f20].copy_from_slice(&[
+            0x21, 0x1c, 0x00, 0x00, 0x68, 0x10, 0x00, 0x00, 0x0e, 0x13, 0x00, 0x00, 0x10, 0x89, 0x08, 0x00,
+        ]);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::runtime_functions::find_pe_runtime_functions(&pe)?;
+        assert_eq!(expected, fns);
 
         Ok(())
     }
