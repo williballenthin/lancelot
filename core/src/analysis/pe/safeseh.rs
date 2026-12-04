@@ -67,14 +67,14 @@ pub fn find_pe_safeseh_handlers(pe: &PE) -> Result<Vec<VA>> {
 
         let mut offset = sehandler_table_va;
         for _ in 0..sehandler_table_count {
-            let target = match pe.module.read_rva_at_va(offset) {
+            let target = match pe.module.address_space.read_u32(offset) {
                 Ok(target) => target,
                 Err(_) => {
                     debug!("failed to read SafeSEH table entry: {:#x}", offset);
                     break;
                 }
             };
-            let target = target + pe.module.address_space.base_address;
+            let target = pe.module.address_space.base_address + target as u64;
 
             if pe.module.probe_va(target, Permissions::X) {
                 ret.push(target);
@@ -82,7 +82,7 @@ pub fn find_pe_safeseh_handlers(pe: &PE) -> Result<Vec<VA>> {
                 debug!("unexpected non-executable SafeSEH target: {:#x}", target);
                 break;
             }
-            offset += pe.module.arch.pointer_size() as u64
+            offset += 4;
         }
     }
 
@@ -145,6 +145,39 @@ mod tests {
 
         let fns = crate::analysis::pe::safeseh::find_pe_safeseh_handlers(&pe)?;
         assert_eq!(0, fns.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_table_of_u32_rvas() -> Result<()> {
+        // point the x64 SEHandlerTable at the k32 export address table, from
+        // its third entry. the next six entries are RVAs into .text.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x74c40..0x74c50], &[0u8; 0x10]);
+        assert_eq!(
+            &buf[0x8d590..0x8d5a8],
+            &[
+                0x80, 0xd6, 0x01, 0x00, 0xd0, 0x83, 0x01, 0x00, 0xc0, 0x01, 0x02, 0x00, 0xe0, 0x09, 0x01, 0x00, 0xf0,
+                0x13, 0x02, 0x00, 0x00, 0x14, 0x02, 0x00,
+            ]
+        );
+        buf[0x74c40..0x74c48].copy_from_slice(&0x1_8008_ef90u64.to_le_bytes());
+        buf[0x74c48..0x74c50].copy_from_slice(&6u64.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::safeseh::find_pe_safeseh_handlers(&pe)?;
+        assert_eq!(
+            fns,
+            vec![
+                0x1_8001_d680,
+                0x1_8001_83d0,
+                0x1_8002_01c0,
+                0x1_8001_09e0,
+                0x1_8002_13f0,
+                0x1_8002_1400
+            ]
+        );
 
         Ok(())
     }
