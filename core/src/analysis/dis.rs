@@ -173,19 +173,6 @@ pub fn does_insn_fallthrough(insn: &DecodedInstruction) -> bool {
     }
 }
 
-fn print_op(_op: &DecodedOperand) {
-    /*
-    if cfg!(feature = "dump_serde") {
-        use serde_json;
-
-        let s = serde_json::to_string(op).unwrap();
-        println!("op: {}", s);
-    } else {
-    */
-    println!("op: TODO(print_op)");
-    //}
-}
-
 pub fn get_operands(insn: &DecodedInstruction) -> impl Iterator<Item = &DecodedOperand> + '_ {
     insn.operands()
         .iter()
@@ -276,9 +263,8 @@ pub fn get_memory_operand_ptr(va: VA, insn: &DecodedInstruction, op: &DecodedOpe
         // this is something like `JMP [0x1000+eax*4]` (32-bit)
         Ok(None)
     } else {
-        println!("{va:#x}: get mem op xref");
-        print_op(op);
-        panic!("not supported");
+        debug!("{va:#x}: unsupported memory operand");
+        Ok(None)
     }
 }
 
