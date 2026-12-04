@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Not};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Not,
+};
 
 use anyhow::Result;
 use log::debug;
@@ -15,8 +18,6 @@ use crate::{
     module::Permissions,
     RVA, VA,
 };
-#[cfg(feature = "disassembler")]
-use std::collections::BTreeSet;
 
 #[cfg(feature = "disassembler")]
 pub mod call_targets;
@@ -87,8 +88,12 @@ pub fn get_imports(pe: &PE) -> Result<BTreeMap<VA, Import>> {
     if let Some(import_directory) = imports::get_import_directory(pe)? {
         let base_address = pe.module.address_space.base_address;
         let psize = pe.module.arch.pointer_size();
+        let mut walked: BTreeSet<VA> = Default::default();
 
-        for import_descriptor in imports::read_import_descriptors(pe, import_directory) {
+        let descriptors: Vec<_> = imports::read_import_descriptors(pe, import_directory).collect();
+        // walk in reverse so that the last descriptor that covers a slot owns it,
+        // as when the Windows loader writes each slot in descriptor order.
+        for import_descriptor in descriptors.into_iter().rev() {
             let Ok(dll) = pe.module.address_space.relative.read_ascii(import_descriptor.name, 1) else {
                 debug!("imports: invalid DLL name: {:#x}", import_descriptor.name);
                 continue;
@@ -98,6 +103,10 @@ pub fn get_imports(pe: &PE) -> Result<BTreeMap<VA, Import>> {
             for i in 0.. {
                 let oft = base_address + import_descriptor.original_first_thunk + (i * psize) as RVA;
                 let ft = base_address + import_descriptor.first_thunk + (i * psize) as RVA;
+
+                if !walked.insert(ft) {
+                    break;
+                }
 
                 match pe.module.read_rva_at_va(ft) {
                     Ok(0x0) | Err(_) => break,
