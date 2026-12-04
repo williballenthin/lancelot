@@ -3,10 +3,7 @@
 use anyhow::Result;
 use log::{debug, warn};
 use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    unimplemented,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 use crate::{
@@ -648,15 +645,10 @@ fn get_coff_fixups(
                     // this makes me think there might be a bug lurking around.
                     target + reloc.addend()
                 }
-                (object::RelocationKind::Unknown, _) => {
-                    if let object::RelocationFlags::Coff { typ } = reloc.flags() {
-                        warn!("coff: reloc: unsupported kind: COFF({:?})", typ);
-                        continue;
-                    } else {
-                        unimplemented!("relocation kind: {:?}", reloc.kind());
-                    }
+                _ => {
+                    warn!("coff: reloc: unsupported kind: {:?} {:?}", reloc.kind(), reloc.flags());
+                    continue;
                 }
-                _ => unimplemented!("relocation kind: {:?}", reloc.kind()),
             };
 
             match reloc.size() {
@@ -674,7 +666,10 @@ fn get_coff_fixups(
                         value:   resolved_address,
                     });
                 }
-                _ => unimplemented!("relocation size: {}", reloc.size()),
+                _ => {
+                    warn!("coff: reloc: unsupported size: {}", reloc.size());
+                    continue;
+                }
             }
         }
     }
@@ -882,8 +877,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn reloc_to_absolute_symbol() -> Result<()> {
+    /// patch a field of the first relocation of .text$mn in tlsdyn.obj, at
+    /// .text$mn+0x6, and check that the loader skips only this relocation.
+    fn assert_first_textmn_reloc_skipped(offset: usize, original: &[u8], patched: &[u8]) -> Result<()> {
         let mut buf = get_buf(Rsrc::TLSDYN);
         let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
         let textmn = get_section_by_name(&coff.module, ".text$mn")
@@ -892,10 +888,8 @@ mod tests {
             .start;
         let relocated = coff.module.address_space.read_bytes(textmn + 0x62, 4)?;
 
-        // SymbolTableIndex of the first relocation of .text$mn.
-        // symbol 0 is @comp.id, an absolute symbol.
-        assert_eq!(&buf[0x4BEA..0x4BEE], &[0x2F, 0x00, 0x00, 0x00]);
-        buf[0x4BEA..0x4BEE].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&buf[offset..offset + original.len()], original);
+        buf[offset..offset + patched.len()].copy_from_slice(patched);
 
         let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
         assert_eq!(
@@ -905,6 +899,27 @@ mod tests {
         assert_eq!(coff.module.address_space.read_bytes(textmn + 0x62, 4)?, relocated);
 
         Ok(())
+    }
+
+    #[test]
+    fn reloc_to_absolute_symbol() -> Result<()> {
+        // SymbolTableIndex of the first relocation of .text$mn.
+        // symbol 0 is @comp.id, an absolute symbol.
+        assert_first_textmn_reloc_skipped(0x4BEA, &[0x2F, 0x00, 0x00, 0x00], &[0x00, 0x00, 0x00, 0x00])
+    }
+
+    #[test]
+    fn reloc_section_index() -> Result<()> {
+        // Type of the first relocation of .text$mn.
+        // IMAGE_REL_I386_DIR32 to IMAGE_REL_I386_SECTION.
+        assert_first_textmn_reloc_skipped(0x4BEE, &[0x06, 0x00], &[0x0A, 0x00])
+    }
+
+    #[test]
+    fn reloc_16_bit() -> Result<()> {
+        // Type of the first relocation of .text$mn.
+        // IMAGE_REL_I386_DIR32 to IMAGE_REL_I386_DIR16.
+        assert_first_textmn_reloc_skipped(0x4BEE, &[0x06, 0x00], &[0x01, 0x00])
     }
 
     #[test]
