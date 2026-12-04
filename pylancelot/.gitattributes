@@ -1,3 +1,0 @@
-*.raw64 filter=lfs diff=lfs merge=lfs -text
-*.dll_ filter=lfs diff=lfs merge=lfs -text
-*.exe_ filter=lfs diff=lfs merge=lfs -text
