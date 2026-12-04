@@ -445,7 +445,8 @@ fn get_coff_fixups(
 
             let object::RelocationEncoding::Generic = reloc.encoding() else {
                 // other encodings are not yet supported/tested.
-                unimplemented!("unexpected relocation encoding: {:?}", reloc.encoding());
+                warn!("coff: reloc: unsupported encoding: {:?}", reloc.encoding());
+                continue;
             };
 
             // see LLVM implementation for reference:
@@ -456,7 +457,8 @@ fn get_coff_fixups(
             //    auto Symbol = RelI->getSymbol();
             let object::RelocationTarget::Symbol(symindex @ object::SymbolIndex(_)) = reloc.target() else {
                 // other targets are not yet supported/tested.
-                unimplemented!("unexpected relocation target: {:?}", reloc.target());
+                warn!("coff: reloc: unsupported target: {:?}", reloc.target());
+                continue;
             };
 
             // the name of the symbol that the relocation is referencing.
@@ -591,7 +593,8 @@ fn get_coff_fixups(
                     *extern_ as i64
                 }
                 _ => {
-                    unimplemented!("unsupported symbol: {:?}", symbol);
+                    warn!("coff: reloc: unsupported symbol: {:?}", symbol);
+                    continue;
                 }
             };
 
@@ -875,6 +878,31 @@ mod tests {
 
         let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
         assert_eq!(coff.module.address_space.read_bytes(textmn, 0xAE)?, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reloc_to_absolute_symbol() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+        let relocated = coff.module.address_space.read_bytes(textmn + 0x62, 4)?;
+
+        // SymbolTableIndex of the first relocation of .text$mn.
+        // symbol 0 is @comp.id, an absolute symbol.
+        assert_eq!(&buf[0x4BEA..0x4BEE], &[0x2F, 0x00, 0x00, 0x00]);
+        buf[0x4BEA..0x4BEE].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(
+            coff.module.address_space.read_bytes(textmn + 0x6, 4)?,
+            &buf[0x4B38 + 0x6..0x4B38 + 0xA]
+        );
+        assert_eq!(coff.module.address_space.read_bytes(textmn + 0x62, 4)?, relocated);
 
         Ok(())
     }
