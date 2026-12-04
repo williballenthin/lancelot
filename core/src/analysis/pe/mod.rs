@@ -89,19 +89,19 @@ pub fn get_imports(pe: &PE) -> Result<BTreeMap<VA, Import>> {
         let psize = pe.module.arch.pointer_size();
 
         for import_descriptor in imports::read_import_descriptors(pe, import_directory) {
-            let dll = pe
-                .module
-                .address_space
-                .relative
-                .read_ascii(import_descriptor.name, 1)?
-                .to_lowercase();
+            let Ok(dll) = pe.module.address_space.relative.read_ascii(import_descriptor.name, 1) else {
+                debug!("imports: invalid DLL name: {:#x}", import_descriptor.name);
+                continue;
+            };
+            let dll = dll.to_lowercase();
 
             for i in 0.. {
                 let oft = base_address + import_descriptor.original_first_thunk + (i * psize) as RVA;
                 let ft = base_address + import_descriptor.first_thunk + (i * psize) as RVA;
 
-                if pe.module.read_rva_at_va(ft)? == 0x0 {
-                    break;
+                match pe.module.read_rva_at_va(ft) {
+                    Ok(0x0) | Err(_) => break,
+                    Ok(_) => {}
                 }
 
                 let symbol = match read_best_thunk_data(pe, oft, ft) {
@@ -317,4 +317,77 @@ fn local_and_thunk_starts(functions: Vec<Function>) -> Vec<VA> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        analysis::pe::{get_imports, Import},
+        loader::pe::{imports, PE},
+        rsrc::*,
+        VA,
+    };
+    use anyhow::Result;
+
+    fn get_k32_imports_without_first_descriptor() -> Result<BTreeMap<VA, Import>> {
+        let buf = get_buf(Rsrc::K32);
+        let pe = PE::from_bytes(&buf)?;
+        let import_directory = imports::get_import_directory(&pe)?.unwrap();
+        let first = imports::read_import_descriptors(&pe, import_directory).next().unwrap();
+        let dll = first.read_name(&pe)?.to_lowercase();
+
+        let all = get_imports(&pe)?;
+        let rest: BTreeMap<VA, Import> = all.clone().into_iter().filter(|(_, i)| i.dll != dll).collect();
+        assert!(!rest.is_empty());
+        assert!(rest.len() < all.len());
+        Ok(rest)
+    }
+
+    #[test]
+    fn k32_import_dll_name_not_mapped() -> Result<()> {
+        let expected = get_k32_imports_without_first_descriptor()?;
+
+        // the Name field of the first import descriptor is at file offset 0x9b0b4.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x9b0b4..0x9b0b8], &[0xb2, 0xfc, 0x09, 0x00]);
+        buf[0x9b0b4..0x9b0b8].copy_from_slice(&0x7fff0000u32.to_le_bytes());
+        let pe = PE::from_bytes(&buf)?;
+
+        assert_eq!(get_imports(&pe)?, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_import_first_thunk_not_mapped() -> Result<()> {
+        let expected = get_k32_imports_without_first_descriptor()?;
+
+        // the FirstThunk field of the first import descriptor is at file offset 0x9b0b8.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x9b0b8..0x9b0bc], &[0x18, 0x89, 0x07, 0x00]);
+        buf[0x9b0b8..0x9b0bc].copy_from_slice(&0x7fff0000u32.to_le_bytes());
+        let pe = PE::from_bytes(&buf)?;
+
+        assert_eq!(get_imports(&pe)?, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn nop_import_directory_at_rva_0() -> Result<()> {
+        let buf = get_buf(Rsrc::NOP);
+        assert!(!get_imports(&PE::from_bytes(&buf)?)?.is_empty());
+
+        // the VirtualAddress of the import data directory is at file offset 0x158.
+        let mut buf = buf;
+        assert_eq!(&buf[0x158..0x15c], &0x6e58u32.to_le_bytes());
+        buf[0x158..0x15c].copy_from_slice(&[0, 0, 0, 0]);
+        let pe = PE::from_bytes(&buf)?;
+
+        assert!(get_imports(&pe)?.is_empty());
+
+        Ok(())
+    }
 }
