@@ -1,4 +1,5 @@
 use std::{
+    borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::{Not, RangeBounds},
 };
@@ -816,8 +817,24 @@ impl CFG {
     }
 
     pub fn get_reaches_to(&self, va: VA) -> impl Iterator<Item = &BasicBlock> + '_ {
-        let mut seen: BTreeSet<VA> = Default::default();
+        self.walk_reaches_to(va, BTreeSet::new())
+    }
 
+    /// like [`CFG::get_reaches_to`], but skip the basic blocks in `seen`,
+    /// and add each basic block that the walk visits to `seen`.
+    pub fn get_reaches_to_unseen<'a>(
+        &'a self,
+        va: VA,
+        seen: &'a mut BTreeSet<VA>,
+    ) -> impl Iterator<Item = &'a BasicBlock> + 'a {
+        self.walk_reaches_to(va, seen)
+    }
+
+    fn walk_reaches_to<'a, S: BorrowMut<BTreeSet<VA>> + 'a>(
+        &'a self,
+        va: VA,
+        mut seen: S,
+    ) -> impl Iterator<Item = &'a BasicBlock> + 'a {
         let mut queue: VecDeque<VA> = Default::default();
         if self.basic_blocks.blocks_by_address.contains_key(&va) {
             queue.push_back(va);
@@ -825,7 +842,7 @@ impl CFG {
 
         std::iter::from_fn(move || loop {
             let bbva = queue.pop_front()?;
-            if seen.contains(&bbva) {
+            if seen.borrow_mut().contains(&bbva) {
                 continue;
             }
 
@@ -838,7 +855,7 @@ impl CFG {
                 queue.push_back(pred);
             }
 
-            seen.insert(bbva);
+            seen.borrow_mut().insert(bbva);
             return Some(bb);
         })
     }

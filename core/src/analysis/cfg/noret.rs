@@ -381,7 +381,7 @@ pub fn cfg_mark_noret(
         // basic blocks to which call instructions flow.
         // if every path through such a function now ends in a dead end,
         // then it's a noret function, too.
-        let mut seen: BTreeSet<VA> = Default::default();
+        let mut visited: BTreeSet<VA> = Default::default();
         for call_insn in callers {
             // the commit above may have removed the call itself, when it was
             // only reachable through another pruned fallthrough.
@@ -389,7 +389,7 @@ pub fn cfg_mark_noret(
                 continue;
             };
 
-            for head in cfg.get_reaches_to(leaf_block) {
+            for head in cfg.get_reaches_to_unseen(leaf_block, &mut visited) {
                 // TODO: augment with function database?
                 let is_function = cfg.flows.flows_by_dst[&head.address]
                     .iter()
@@ -397,7 +397,6 @@ pub fn cfg_mark_noret(
 
                 if is_function
                     && !noret.contains(&head.address)
-                    && seen.insert(head.address)
                     && is_provably_noret(module, cfg, &decoder, head.address, noret)
                 {
                     log::debug!("noret function: {:#x}", head.address);
