@@ -267,6 +267,10 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     };
     debug!("pe: base address: {:#x}", base_address);
 
+    if section_alignment == 0 {
+        return Err(PEError::MalformedPEFile("SectionAlignment is 0".to_string()).into());
+    }
+
     let mut sections = vec![load_pe_header(buf, &pe, base_address)?];
     for section in pe.sections.iter() {
         sections.push(load_pe_section(base_address, section_alignment, section)?);
@@ -423,6 +427,31 @@ mod tests {
 
         assert_eq!(0x4d, pe.module.address_space.relative.read_u8(0x0)?);
         assert_eq!(0x5a, pe.module.address_space.relative.read_u8(0x1)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_alignment_zero() -> Result<()> {
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x10, 0x00, 0x00]);
+        buf[0x111] = 0x00;
+
+        let err = crate::loader::pe::PE::from_bytes(&buf).err().unwrap();
+        assert!(err.to_string().contains("SectionAlignment"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_alignment_one() -> Result<()> {
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x10, 0x00, 0x00]);
+        buf[0x110] = 0x01;
+        buf[0x111] = 0x00;
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(0x4d, pe.module.address_space.relative.read_u8(0x0)?);
 
         Ok(())
     }
