@@ -277,7 +277,9 @@ fn get_coff_symbols(obj: &object::File, module: &Module) -> Symbols {
                 }
             };
 
-            let target_section = obj.section_by_index(secindex).expect("invalid section index");
+            let Ok(target_section) = obj.section_by_index(secindex) else {
+                continue;
+            };
 
             let mapped_section = match module
                 .sections
@@ -818,6 +820,31 @@ mod tests {
         assert!(coff.module.is_in_image(file_end - 1));
         assert!(!coff.module.is_in_image(file_end));
         assert_eq!(coff.module.address_space.read_u8(file_end)?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn symbol_section_number_out_of_range() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert!(coff.symbols.by_name.contains_key("___xd_a"));
+
+        // name and SectionNumber of symbol 14.
+        assert_eq!(&buf[0x530B..0x5313], b"___xd_a\0");
+        assert_eq!(&buf[0x5317..0x5319], &[0x05, 0x00]);
+        buf[0x5317..0x5319].copy_from_slice(&[0xFF, 0x7F]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert!(!coff.symbols.by_name.contains_key("___xd_a"));
+        assert_eq!(
+            coff.symbols
+                .by_name
+                .get("__ehhandler$___dyn_tls_init@12")
+                .unwrap()
+                .address,
+            0x20007000
+        );
 
         Ok(())
     }
