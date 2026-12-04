@@ -31,62 +31,70 @@ pub fn find_pe_safeseh_handlers(pe: &PE) -> Result<Vec<VA>> {
     if let Ok(Some(load_config_directory)) = pe.get_data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
         debug!("load config directory: {:#x}", load_config_directory.address);
 
-        // offsets defined here:
-        // https://docs.microsoft.com/en-us/windows/desktop/debug/pe-format#load-configuration-directory
-
-        // according to IDA, the first DWORD is `Size` not `Characteristics` (unused).
-        let size = pe.module.address_space.read_u32(load_config_directory.address)?;
-
-        // max offset into the config directory that we'll read.
-        let max_config_directory_offset = match pe.module.arch {
-            // CFG flags
-            Arch::X32 => 0x48,
-            Arch::X64 => 0x70,
-        };
-
-        if max_config_directory_offset > size {
-            debug!("no SafeSEH table: load config directory too small");
-            return Ok(ret);
-        }
-
-        let sehandler_table_va: VA = match pe.module.arch {
-            Arch::X32 => pe.module.read_va_at_va(load_config_directory.address + 0x40)?,
-            Arch::X64 => pe.module.read_va_at_va(load_config_directory.address + 0x60)?,
-        };
-        if sehandler_table_va == 0 {
-            debug!("SafeSEH table empty");
-            return Ok(ret);
-        };
-        debug!("SafeSEH table: {:#x}", sehandler_table_va);
-
-        let sehandler_table_count = match pe.module.arch {
-            Arch::X32 => pe.module.address_space.read_u32(load_config_directory.address + 0x44)? as u64,
-            Arch::X64 => pe.module.address_space.read_u64(load_config_directory.address + 0x68)?,
-        };
-        debug!("SafeSEH table count: {:#x}", sehandler_table_count);
-
-        let mut offset = sehandler_table_va;
-        for _ in 0..sehandler_table_count {
-            let target = match pe.module.address_space.read_u32(offset) {
-                Ok(target) => target,
-                Err(_) => {
-                    debug!("failed to read SafeSEH table entry: {:#x}", offset);
-                    break;
-                }
-            };
-            let target = pe.module.address_space.base_address + target as u64;
-
-            if pe.module.probe_va(target, Permissions::X) {
-                ret.push(target);
-            } else {
-                debug!("unexpected non-executable SafeSEH target: {:#x}", target);
-                break;
-            }
-            offset += 4;
+        if let Err(e) = read_safeseh_handlers(pe, load_config_directory.address, &mut ret) {
+            debug!("failed to read load config: {}", e);
         }
     }
 
     Ok(ret)
+}
+
+fn read_safeseh_handlers(pe: &PE, load_config_address: VA, ret: &mut Vec<VA>) -> Result<()> {
+    // offsets defined here:
+    // https://docs.microsoft.com/en-us/windows/desktop/debug/pe-format#load-configuration-directory
+
+    // according to IDA, the first DWORD is `Size` not `Characteristics` (unused).
+    let size = pe.module.address_space.read_u32(load_config_address)?;
+
+    // max offset into the config directory that we'll read.
+    let max_config_directory_offset = match pe.module.arch {
+        // CFG flags
+        Arch::X32 => 0x48,
+        Arch::X64 => 0x70,
+    };
+
+    if max_config_directory_offset > size {
+        debug!("no SafeSEH table: load config directory too small");
+        return Ok(());
+    }
+
+    let sehandler_table_va: VA = match pe.module.arch {
+        Arch::X32 => pe.module.read_va_at_va(load_config_address + 0x40)?,
+        Arch::X64 => pe.module.read_va_at_va(load_config_address + 0x60)?,
+    };
+    if sehandler_table_va == 0 {
+        debug!("SafeSEH table empty");
+        return Ok(());
+    };
+    debug!("SafeSEH table: {:#x}", sehandler_table_va);
+
+    let sehandler_table_count = match pe.module.arch {
+        Arch::X32 => pe.module.address_space.read_u32(load_config_address + 0x44)? as u64,
+        Arch::X64 => pe.module.address_space.read_u64(load_config_address + 0x68)?,
+    };
+    debug!("SafeSEH table count: {:#x}", sehandler_table_count);
+
+    let mut offset = sehandler_table_va;
+    for _ in 0..sehandler_table_count {
+        let target = match pe.module.address_space.read_u32(offset) {
+            Ok(target) => target,
+            Err(_) => {
+                debug!("failed to read SafeSEH table entry: {:#x}", offset);
+                break;
+            }
+        };
+        let target = pe.module.address_space.base_address + target as u64;
+
+        if pe.module.probe_va(target, Permissions::X) {
+            ret.push(target);
+        } else {
+            debug!("unexpected non-executable SafeSEH target: {:#x}", target);
+            break;
+        }
+        offset += 4;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -178,6 +186,21 @@ mod tests {
                 0x1_8002_1400
             ]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_load_config_not_mapped() -> Result<()> {
+        // move the LOAD_CONFIG directory RVA from 0x765e0 to 0x7fff0000,
+        // past the end of the image.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x1c0..0x1c4], &0x765e0u32.to_le_bytes());
+        buf[0x1c0..0x1c4].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::safeseh::find_pe_safeseh_handlers(&pe)?;
+        assert_eq!(0, fns.len());
 
         Ok(())
     }
