@@ -42,6 +42,10 @@ jobs:
             manylinux: auto
             interpreter: 3.10 3.11 3.12 3.13 3.14 pypy3.11
             target: i686
+            # Docker 29.4.2 on ubuntu-26.04 denies socketcall(2),
+            # so i386 glibc containers cannot resolve host names:
+            # https://github.com/actions/runner-images/issues/14790
+            runner: ubuntu-24.04
           - os: linux
             manylinux: auto
             interpreter: 3.10 3.11 3.12 3.13 3.14  # no pypy
@@ -76,7 +80,7 @@ jobs:
             interpreter: 3.10 3.11 3.12 3.13 3.14 # no pypy
             target: aarch64
 
-    runs-on: ${{ (matrix.os == 'linux' && 'ubuntu') || matrix.os }}-latest
+    runs-on: ${{ matrix.runner || format('{0}-latest', (matrix.os == 'linux' && 'ubuntu') || matrix.os) }}
     env:
       # zydis 3.x bundles an old zydis-c with cmake_minimum_required < 3.5
       # newer CMake versions reject this, so we need to override the policy
