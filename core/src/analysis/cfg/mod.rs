@@ -895,19 +895,54 @@ impl CFG {
     // it does not remove flows "upwards".
     //
     // records the addresses whose flows changed in `changes`.
+    //
+    // the pending work is on the heap, not the call stack,
+    // because a chain of fallthroughs can be very long.
+    // the work is done depth first:
+    // the flows from a target are pruned in their order,
+    // and then the target is removed.
     fn prune_flow(&mut self, va: VA, flow: &Flow, changes: &mut Changes) {
+        enum Work {
+            Prune(VA, Flow),
+            Remove(VA),
+        }
+
+        let mut work: Vec<Work> = vec![Work::Prune(va, *flow)];
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Prune(va, flow) => {
+                    if let Some(target) = self.prune_one_flow(va, &flow, changes) {
+                        work.push(Work::Remove(target));
+                        // the target may not be an instruction at all:
+                        // a fallthrough or jump to bytes that didn't decode has a
+                        // flows_by_dst entry but no instruction and no flows of its own.
+                        if let Some(flows) = self.flows.flows_by_src.get(&target) {
+                            work.extend(flows.iter().rev().map(|&flow| Work::Prune(target, flow)));
+                        }
+                    }
+                }
+                Work::Remove(target) => {
+                    if let Some(insn) = self.insns.insns_by_address.remove(&target) {
+                        changes.removed.insert(target, insn.length);
+                    }
+                    self.flows.flows_by_src.remove(&target);
+                    self.flows.flows_by_dst.remove(&target);
+                    // TODO: this won't break a cycle/loop. but that sounds generally
+                    // hard.
+                }
+            }
+        }
+    }
+
+    // remove one flow from a given address, as described for `prune_flow`.
+    //
+    // returns the target when it is now unreferenced,
+    // and then the caller must prune its flows and remove it.
+    fn prune_one_flow(&mut self, va: VA, flow: &Flow, changes: &mut Changes) -> Option<VA> {
         // remove flow from insn[va].flows
         // remove flow from flows.flows_by_src[va]
         // remove flow from flows.flows_by_dst[va]
-        // if the target is now unreferenced:
-        //   - recurse prune target instruction flows, and
-        //   - remove target instruction
-        //
-        // at the moment, it removes flows recursively "downwards",
-        // that is, following flows from src to dst.
-        //
-        // it does not remove flows "upwards".
-        // this might be interesting, but not considered here.
+        // if the target is now unreferenced, return it.
 
         log::debug!("cfg: prune: {:x?} at {:#x}", flow, va);
 
@@ -953,10 +988,10 @@ impl CFG {
 
             // indirect: we're good, no recurse necessary.
             Flow::Call(Target::Indirect(_)) => {
-                return;
+                return None;
             }
             Flow::UnconditionalJump(Target::Indirect(_)) => {
-                return;
+                return None;
             }
         };
 
@@ -974,27 +1009,14 @@ impl CFG {
                 // if the call is pruned as noret, the jump goes, but the
                 // function (found via its pdata entry) must not.
                 log::debug!("cfg: prune: {:x?} at {:#x}: target: {:#x}: root", flow, va, target);
-                return;
+                return None;
             }
 
             log::debug!("cfg: prune: {:x?} at {:#x}: target: {:#x}: now empty", flow, va, target);
-            // the target may not be an instruction at all:
-            // a fallthrough or jump to bytes that didn't decode has a
-            // flows_by_dst entry but no instruction and no flows of its own.
-            if let Some(flows) = self.flows.flows_by_src.get(&target).cloned() {
-                for flow in flows.iter() {
-                    self.prune_flow(target, flow, changes);
-                }
-            }
-
-            if let Some(insn) = self.insns.insns_by_address.remove(&target) {
-                changes.removed.insert(target, insn.length);
-            }
-            self.flows.flows_by_src.remove(&target);
-            self.flows.flows_by_dst.remove(&target);
-            // TODO: this won't break a cycle/loop. but that sounds generally
-            // hard.
+            return Some(target);
         }
+
+        None
     }
 
     // prune fallthrough flows from the given call instruction,

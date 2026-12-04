@@ -832,6 +832,36 @@ mod tests {
     }
 
     #[test]
+    fn noret_call_before_long_fallthrough_chain() -> Result<()> {
+        // .text of nop.exe is at file offset 0x1000, VA 0x401000.
+        // write `call [0x40600C]` (ExitProcess) at its start,
+        // then nops up to the existing `ret` at 0x405F41.
+        // that is about 20000 instructions that only fall through.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1000..0x1006], b"\x83\x7c\x24\x04\x01\x7e");
+        assert_eq!(buf[0x5F41], 0xC3);
+        buf[0x1000..0x1006].copy_from_slice(b"\xFF\x15\x0C\x60\x40\x00");
+        buf[0x1006..0x5F41].fill(0x90);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let mut insns: InstructionIndex = Default::default();
+        insns.build_index(&pe.module, 0x401000)?;
+        let mut cfg = CFG::from_instructions(&pe.module, insns)?;
+        assert!(cfg.insns.insns_by_address.contains_key(&0x405F40));
+
+        let noret = prune_by_name(&pe.module, &mut cfg, &[(0x40600C, "kernel32.dll!ExitProcess")])?;
+
+        assert!(noret.contains(&0x40600C));
+        assert_eq!(
+            cfg.insns.insns_by_address.keys().copied().collect::<Vec<_>>(),
+            vec![0x401000]
+        );
+        assert_eq!(cfg.basic_blocks.blocks_by_address[&0x401000].length, 6);
+
+        Ok(())
+    }
+
+    #[test]
     fn noret_imports_nop() -> Result<()> {
         let buf = get_buf(Rsrc::NOP);
         let pe = crate::loader::pe::PE::from_bytes(&buf)?;
