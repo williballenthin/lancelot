@@ -50,11 +50,12 @@ pub trait AddressSpace<T> {
         }
     }
 
-    fn read_bytes(&self, offset: T, length: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; length];
-        self.read_into(offset, &mut buf)?;
-        Ok(buf)
-    }
+    /// Read `length` bytes at the given offset.
+    ///
+    /// Errors:
+    ///
+    ///   - PageMapError - if any address in the range is not mapped.
+    fn read_bytes(&self, offset: T, length: usize) -> Result<Vec<u8>>;
 
     /// Create an address space thats backed by this address space,
     /// where all reads are relative to the given address.
@@ -149,6 +150,11 @@ impl AddressSpace<RVA> for RelativeAddressSpace {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
         self.map.slice_into(offset, buf)?;
         Ok(())
+    }
+
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        let end = offset.checked_add(length as u64).ok_or(PageMapError::NotMapped)?;
+        self.map.slice(offset, end)
     }
 
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
@@ -267,6 +273,10 @@ impl AddressSpace<RVA> for &RelativeAddressSpace {
         (*self).read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
         (*self).read_ascii(offset, minimum_length)
     }
@@ -318,6 +328,14 @@ impl AddressSpace<VA> for AbsoluteAddressSpace {
         self.relative.read_into((offset - self.base_address) as RVA, buf)
     }
 
+    fn read_bytes(&self, offset: VA, length: usize) -> Result<Vec<u8>> {
+        if offset < self.base_address {
+            return Err(PageMapError::NotMapped.into());
+        }
+
+        self.relative.read_bytes((offset - self.base_address) as RVA, length)
+    }
+
     fn read_ascii(&self, offset: VA, minimum_length: usize) -> Result<String> {
         if offset < self.base_address {
             return Err(PageMapError::NotMapped.into());
@@ -350,6 +368,10 @@ impl AddressSpace<VA> for &AbsoluteAddressSpace {
         (*self).read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: VA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: VA, minimum_length: usize) -> Result<String> {
         (*self).read_ascii(offset, minimum_length)
     }
@@ -377,6 +399,11 @@ impl AddressSpace<RVA> for AddressSpaceSlice<'_> {
         self.inner.read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
+        self.inner.read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
         let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
         self.inner.read_ascii(offset, minimum_length)
@@ -395,6 +422,10 @@ impl AddressSpace<RVA> for AddressSpaceSlice<'_> {
 impl AddressSpace<RVA> for &AddressSpaceSlice<'_> {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
         (*self).read_into(offset, buf)
+    }
+
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
     }
 
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
@@ -440,6 +471,22 @@ mod tests {
         assert!(err.is::<PageMapError>());
 
         let err = slice.read_ascii(0x4, 1).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_bytes_huge_length() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+        assert_eq!(aspace.relative.read_bytes(0x0, 2)?, b"MZ");
+
+        let err = aspace.relative.read_bytes(0x0, usize::MAX / 2).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        let err = aspace.read_bytes(aspace.base_address, usize::MAX / 2).unwrap_err();
         assert!(err.is::<PageMapError>());
 
         Ok(())
