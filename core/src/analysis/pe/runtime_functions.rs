@@ -58,8 +58,11 @@ struct RuntimeFunction {
     unwind_info_address: VA,
 }
 
-/// Read the RUNTIME_FUNCTION structure at the given address,
-/// validate it, and return it.
+/// Read the RUNTIME_FUNCTION structure at the given address.
+/// Returns None for an entry filled with zeros.
+///
+/// Errors:
+///   - PageMapError - if the structure is not mapped.
 fn read_runtime_function(pe: &PE, offset: VA) -> Result<Option<RuntimeFunction>> {
     let function_start = pe.module.address_space.read_u32(offset)? as RVA;
     let function_end = pe.module.address_space.read_u32(offset + 4)? as RVA;
@@ -69,14 +72,6 @@ fn read_runtime_function(pe: &PE, offset: VA) -> Result<Option<RuntimeFunction>>
         return Ok(None);
     }
 
-    if !pe.module.probe_rva(function_start, Permissions::X) {
-        return Err(RuntimeFunctionError::InvalidRuntimeFunction.into());
-    }
-
-    if !pe.module.probe_rva(unwind_info_rva, Permissions::R) {
-        return Err(RuntimeFunctionError::InvalidRuntimeFunction.into());
-    }
-
     let base_address = pe.module.address_space.base_address;
 
     Ok(Some(RuntimeFunction {
@@ -84,6 +79,18 @@ fn read_runtime_function(pe: &PE, offset: VA) -> Result<Option<RuntimeFunction>>
         function_end:        base_address + function_end,
         unwind_info_address: base_address + unwind_info_rva,
     }))
+}
+
+fn validate_runtime_function(pe: &PE, runtime_function: &RuntimeFunction) -> Result<()> {
+    if !pe.module.probe_va(runtime_function.function_start, Permissions::X) {
+        return Err(RuntimeFunctionError::InvalidRuntimeFunction.into());
+    }
+
+    if !pe.module.probe_va(runtime_function.unwind_info_address, Permissions::R) {
+        return Err(RuntimeFunctionError::InvalidRuntimeFunction.into());
+    }
+
+    Ok(())
 }
 
 fn read_unwind_info(pe: &PE, offset: VA) -> Result<UnwindInfo> {
@@ -132,7 +139,10 @@ fn read_unwind_info(pe: &PE, offset: VA) -> Result<UnwindInfo> {
         //
         // https://docs.microsoft.com/en-us/cpp/build/exception-handling-x64?view=vs-2019#chained-unwind-info-structures
         match read_runtime_function(pe, data_address)? {
-            Some(runtime_function) => UnwindInfoData::ChainedUnwindInfo(runtime_function),
+            Some(runtime_function) => {
+                validate_runtime_function(pe, &runtime_function)?;
+                UnwindInfoData::ChainedUnwindInfo(runtime_function)
+            }
             None => return Err(RuntimeFunctionError::InvalidUnwindInfo.into()),
         }
     } else {
@@ -157,13 +167,10 @@ fn read_unwind_info(pe: &PE, offset: VA) -> Result<UnwindInfo> {
 // ref: https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/src/coreclr/unwinder/amd64/unwinder.cpp#L409
 const UNWIND_CHAIN_LIMIT: usize = 32;
 
-/// Read the RUNTIME_FUNCTION at the given address and follow its chained
-/// UNWIND_INFO to the start of the function.
-/// Returns None for an entry filled with zeros.
-fn read_function_start(pe: &PE, va: VA) -> Result<Option<VA>> {
-    let Some(runtime_function) = read_runtime_function(pe, va)? else {
-        return Ok(None);
-    };
+/// Validate the RUNTIME_FUNCTION read from the given address and follow its
+/// chained UNWIND_INFO to the start of the function.
+fn read_function_start(pe: &PE, va: VA, runtime_function: RuntimeFunction) -> Result<VA> {
+    validate_runtime_function(pe, &runtime_function)?;
 
     debug!("pdata: found RUNTIME_FUNCTION@{:#x}", va);
     let mut unwind_info = read_unwind_info(pe, runtime_function.unwind_info_address)?;
@@ -204,7 +211,7 @@ fn read_function_start(pe: &PE, va: VA) -> Result<Option<VA>> {
         va, function_start
     );
 
-    Ok(Some(function_start))
+    Ok(function_start)
 }
 
 pub fn find_pe_runtime_functions(pe: &PE) -> Result<Vec<VA>> {
@@ -218,11 +225,11 @@ pub fn find_pe_runtime_functions(pe: &PE) -> Result<Vec<VA>> {
         #[allow(non_upper_case_globals)]
         const sizeof_RUNTIME_FUNCTION: usize = 4 * 3;
 
-        for va in (exception_directory.address..exception_directory.address + exception_directory.size)
+        for va in (exception_directory.address..exception_directory.address.saturating_add(exception_directory.size))
             .step_by(sizeof_RUNTIME_FUNCTION)
         {
-            match read_function_start(pe, va) {
-                Ok(Some(function_start)) => ret.push(function_start),
+            let runtime_function = match read_runtime_function(pe, va) {
+                Ok(Some(runtime_function)) => runtime_function,
                 Ok(None) => {
                     // just read an entry filled with zeros.
                     //
@@ -230,9 +237,19 @@ pub fn find_pe_runtime_functions(pe: &PE) -> Result<Vec<VA>> {
                     // with zero entries (possibly hundreds, at the front), with
                     // the real entries following. so don't treat a zero entry as
                     // the end of the table: skip it and keep scanning. the loop
-                    // is bounded by the directory size, so this always terminates.
+                    // ends at the directory size or at the first entry that is
+                    // not mapped, so this always terminates.
                     continue;
                 }
+                Err(e) => {
+                    // the table cannot continue past the end of mapped memory.
+                    debug!("pdata: RUNTIME_FUNCTION@{:#x} not mapped: {}", va, e);
+                    break;
+                }
+            };
+
+            match read_function_start(pe, va, runtime_function) {
+                Ok(function_start) => ret.push(function_start),
                 Err(e) => {
                     // such as a packed program, whose exception directory
                     // describes code that hasn't been unpacked yet.
