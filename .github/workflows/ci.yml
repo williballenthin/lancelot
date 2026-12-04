@@ -12,8 +12,6 @@ jobs:
     runs-on: [ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
-        with:
-          lfs: true
       - uses: actions-rs/toolchain@v1
         with:
           profile: minimal
@@ -80,9 +78,6 @@ jobs:
     runs-on: [ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
-        with:
-          # jslancelot tests use pylancelot's LFS-tracked test fixtures
-          lfs: true
       - uses: actions-rs/toolchain@v1
         with:
           profile: minimal
