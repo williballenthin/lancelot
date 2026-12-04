@@ -118,20 +118,6 @@ pub fn find_pe_cfguard_functions(pe: &PE) -> Result<Vec<VA>> {
                     return Ok(vec![]);
                 }
             };
-            // the count comes from the file, so check that the table fits in the image
-            // before allocating a buffer for it.
-            let cfg_table_end = match cfg_table_va.checked_add(cfg_table_len as u64 - 1) {
-                Some(end) => end,
-                None => {
-                    debug!("CF Guard table size overflows");
-                    return Ok(vec![]);
-                }
-            };
-            let is_mapped = |va: VA| pe.module.sections.iter().any(|s| s.virtual_range.contains(&va));
-            if !is_mapped(cfg_table_va) || !is_mapped(cfg_table_end) {
-                debug!("CF Guard table not mapped: {:#x}-{:#x}", cfg_table_va, cfg_table_end);
-                return Ok(vec![]);
-            }
             let cfg_table = pe.module.address_space.read_bytes(cfg_table_va, cfg_table_len);
             let cfg_table = match cfg_table {
                 Ok(cfg_table) => cfg_table,
