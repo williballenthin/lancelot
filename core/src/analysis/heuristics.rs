@@ -297,13 +297,15 @@ fn is_unlikely_mnemonic(mnemonic: zydis::Mnemonic) -> bool {
     )
 }
 
+/// The most padding bytes that can come before a table aligned to 16 bytes.
+const MAX_ALIGNMENT_PADDING: u64 = 15;
+
 /// Is there a pointer table at the given address, possibly after some alignment padding?
 fn is_padded_pointer_table(module: &Module, va: VA) -> bool {
-    let mut va = va;
-    while let Ok(0x90 | 0xCC) = module.address_space.read_u8(va) {
-        va += 1;
-    }
-    is_pointer_table(module, va)
+    let padding = (0..MAX_ALIGNMENT_PADDING)
+        .take_while(|&i| matches!(module.address_space.read_u8(va + i), Ok(0x90 | 0xCC)))
+        .count() as u64;
+    is_pointer_table(module, va + padding)
 }
 
 /// Is this a call or (conditional) jump? That is, a control flow instruction with a target operand.
@@ -528,5 +530,19 @@ mod tests {
         //   3:  5f                      pop    rdi
         //   4:  c3                      ret
         assert!(!is_probably_code64(&[0x57, 0x13, 0xC1, 0x5F, 0xC3]));
+    }
+
+    #[test]
+    fn int3_run_before_pointer_table() -> anyhow::Result<()> {
+        // mimikatz.exe_ has a jump table at 0x402017 (file offset 0x1417) after the code of its function.
+        let mut buf = crate::rsrc::get_buf(crate::rsrc::Rsrc::MIMI);
+        assert_eq!(&buf[0x1417..0x141B], &0x401fdbu32.to_le_bytes());
+        buf[0x1407..0x1417].fill(0xCC);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        assert!(super::is_padded_pointer_table(&pe.module, 0x402017 - 15));
+        assert!(!super::is_padded_pointer_table(&pe.module, 0x402017 - 16));
+
+        Ok(())
     }
 }
