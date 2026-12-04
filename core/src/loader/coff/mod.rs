@@ -204,7 +204,7 @@ fn load_coff_module(
         .max();
 
     let module = if let Some(max_address) = max_address {
-        let mut address_space = RelativeAddressSpace::with_capacity(max_address);
+        let mut address_space = RelativeAddressSpace::with_capacity(max_address - base_address);
 
         for section in sections.iter() {
             let vstart = section.virtual_range.start;
