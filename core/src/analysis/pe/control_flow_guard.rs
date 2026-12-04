@@ -104,10 +104,34 @@ pub fn find_pe_cfguard_functions(pe: &PE) -> Result<Vec<VA>> {
             //
             // 4 == sizeof(i32) RVA to function start, both x32 and x64
             let cfg_table_entry_size: usize = 4 + stride;
-            let cfg_table = pe
-                .module
-                .address_space
-                .read_bytes(cfg_table_va, cfg_table_count as usize * cfg_table_entry_size);
+            let cfg_table_len = match usize::try_from(cfg_table_count)
+                .ok()
+                .and_then(|count| count.checked_mul(cfg_table_entry_size))
+            {
+                Some(0) => {
+                    debug!("CF guard table empty");
+                    return Ok(vec![]);
+                }
+                Some(len) => len,
+                None => {
+                    debug!("CF Guard table size overflows");
+                    return Ok(vec![]);
+                }
+            };
+            // the count comes from the file, so check that the table fits in the image
+            // before allocating a buffer for it.
+            let cfg_table_end = match cfg_table_va.checked_add(cfg_table_len as u64 - 1) {
+                Some(end) => end,
+                None => {
+                    debug!("CF Guard table size overflows");
+                    return Ok(vec![]);
+                }
+            };
+            if !pe.module.probe_va(cfg_table_va, Permissions::R) || !pe.module.probe_va(cfg_table_end, Permissions::R) {
+                debug!("CF Guard table not mapped: {:#x}-{:#x}", cfg_table_va, cfg_table_end);
+                return Ok(vec![]);
+            }
+            let cfg_table = pe.module.address_space.read_bytes(cfg_table_va, cfg_table_len);
             let cfg_table = match cfg_table {
                 Ok(cfg_table) => cfg_table,
                 Err(_) => {
@@ -224,6 +248,22 @@ mod tests {
     #[test]
     fn mimi() -> Result<()> {
         let buf = get_buf(Rsrc::MIMI);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
+        assert_eq!(0, fns.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn load_config_in_dos_header() -> Result<()> {
+        // set the LOAD_CONFIG directory size to 0x10000, keeping its RVA at 0,
+        // so the CFG fields come from the DOS stub text: the table count is
+        // 0x72676f72 ("rogr") and the stride is 6.
+        let mut buf = get_buf(Rsrc::MIMI);
+        assert_eq!(&buf[0x1e0..0x1e8], &[0u8; 8]);
+        buf[0x1e6] = 0x01;
         let pe = crate::loader::pe::PE::from_bytes(&buf)?;
 
         let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
