@@ -127,7 +127,8 @@ pub fn find_pe_cfguard_functions(pe: &PE) -> Result<Vec<VA>> {
                     return Ok(vec![]);
                 }
             };
-            if !pe.module.probe_va(cfg_table_va, Permissions::R) || !pe.module.probe_va(cfg_table_end, Permissions::R) {
+            let is_mapped = |va: VA| pe.module.sections.iter().any(|s| s.virtual_range.contains(&va));
+            if !is_mapped(cfg_table_va) || !is_mapped(cfg_table_end) {
                 debug!("CF Guard table not mapped: {:#x}-{:#x}", cfg_table_va, cfg_table_end);
                 return Ok(vec![]);
             }
@@ -264,6 +265,20 @@ mod tests {
         let mut buf = get_buf(Rsrc::MIMI);
         assert_eq!(&buf[0x1e0..0x1e8], &[0u8; 8]);
         buf[0x1e6] = 0x01;
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
+        assert_eq!(0, fns.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_table_count_overflow() -> Result<()> {
+        // the CFG table count in the k32 load config is at file offset 0x74c68.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x74c68..0x74c70], &0x5dcu64.to_le_bytes());
+        buf[0x74c68..0x74c70].copy_from_slice(&u64::MAX.to_le_bytes());
         let pe = crate::loader::pe::PE::from_bytes(&buf)?;
 
         let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
