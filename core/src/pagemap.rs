@@ -381,7 +381,7 @@ impl<T: Default + Copy> PageMap<T> {
     /// errors:
     ///   - PageMapError::NotMapped: if any requested address is not mapped
     pub fn slice_into<'a>(&self, start: RVA, buf: &'a mut [T]) -> Result<&'a [T]> {
-        let end = start + buf.len() as u64;
+        let end = start.checked_add(buf.len() as u64).ok_or(PageMapError::NotMapped)?;
         if page(start) == page(end) {
             self.slice_into_simple(start, buf)
         } else {

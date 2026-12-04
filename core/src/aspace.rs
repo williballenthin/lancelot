@@ -373,12 +373,12 @@ pub struct AddressSpaceSlice<'a> {
 
 impl AddressSpace<RVA> for AddressSpaceSlice<'_> {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
-        let offset = self.base_address + offset;
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
         self.inner.read_into(offset, buf)
     }
 
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
-        let offset = self.base_address + offset;
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
         self.inner.read_ascii(offset, minimum_length)
     }
 
@@ -403,5 +403,45 @@ impl AddressSpace<RVA> for &AddressSpaceSlice<'_> {
 
     fn slice(&self, offset: RVA) -> Result<AddressSpaceSlice<'_>> {
         (*self).slice(offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{aspace::AddressSpace, pagemap::PageMapError, rsrc::*};
+    use anyhow::Result;
+
+    #[test]
+    fn read_near_max_address() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+
+        for offset in [u64::MAX - 3, u64::MAX - 1, u64::MAX] {
+            let err = aspace.relative.read_u32(offset).unwrap_err();
+            assert!(err.is::<PageMapError>());
+
+            let err = aspace.read_u32(offset).unwrap_err();
+            assert!(err.is::<PageMapError>());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn slice_read_past_max_address() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let relative = &pe.module.address_space.relative;
+        assert_eq!(relative.read_u16(0x0)?, 0x5a4d);
+
+        let slice = relative.slice(u64::MAX - 1)?;
+        let err = slice.read_u32(0x4).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        let err = slice.read_ascii(0x4, 1).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        Ok(())
     }
 }
