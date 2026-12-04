@@ -112,10 +112,16 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
         panic!("unexpected flags type");
     }
 
-    // virtual address is zero for the sample data i'm working with right
-    // now. since we map the file directly to memory, we don't support virtual
-    // mappings.
-    assert_eq!(section.address(), 0);
+    // object adds the section address to symbol addresses, and relocation
+    // offsets include it, but the loader handles neither.
+    if section.address() != 0 {
+        return Err(COFFError::FormatNotSupported(format!(
+            "section {} has virtual address {:#x}",
+            name,
+            section.address()
+        ))
+        .into());
+    }
 
     let vsize = if section.align() > 1 {
         util::align(section.size(), section.align())
@@ -772,6 +778,19 @@ mod tests {
     use anyhow::Result;
 
     use crate::{arch, aspace::AddressSpace, emu::mmu::PAGE_SIZE, loader::coff::get_section_by_name, rsrc::*};
+
+    #[test]
+    fn section_virtual_address() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+
+        // VirtualAddress of the section header of .text$mn.
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x00, 0x00, 0x00]);
+        buf[0x110..0x114].copy_from_slice(&[0x00, 0x10, 0x00, 0x00]);
+
+        assert!(crate::loader::coff::COFF::from_bytes(&buf).is_err());
+
+        Ok(())
+    }
 
     #[test]
     fn base_address() -> Result<()> {
