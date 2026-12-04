@@ -61,12 +61,17 @@ pub trait AddressSpace<T> {
     /// where all reads are relative to the given address.
     fn slice(&self, offset: RVA) -> Result<AddressSpaceSlice<'_>>;
 
-    /// Read a NULL-terminated, ASCII-encoded string at the given offset.
+    /// Read an ASCII string at the given offset.
+    ///
+    /// The string ends before the first NULL byte, the first byte that is not printable ASCII (tab, newline, and
+    /// carriage return are allowed), or the first address that is not mapped. A string longer than `MAX_ASCII_LENGTH`
+    /// bytes is truncated to `MAX_ASCII_LENGTH` bytes.
     ///
     /// Errors:
     ///
-    ///   - PageMapError - if the address is not mapped.
-    ///   - std::str::from_utf8 errors - if the data is not valid utf8
+    ///   - StringTooShort - if the string has fewer than `minimum_length` bytes. This includes an offset that is not
+    ///     mapped.
+    ///   - PageMapError - if the offset cannot be translated into the underlying address space.
     fn read_ascii(&self, offset: T, minimum_length: usize) -> Result<String>;
 }
 
@@ -146,6 +151,8 @@ impl RelativeAddressSpace {
     }
 }
 
+pub const MAX_ASCII_LENGTH: usize = 0x1000;
+
 impl AddressSpace<RVA> for RelativeAddressSpace {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
         self.map.slice_into(offset, buf)?;
@@ -170,6 +177,7 @@ impl AddressSpace<RVA> for RelativeAddressSpace {
             .map(|c| c.unwrap())
             .take_while(|&c| c != 0)
             .take_while(|&c| c < END_OF_ASCII && (c >= SPACE || c == TAB || c == NEWLINE || c == LINEFEED))
+            .take(MAX_ASCII_LENGTH)
             .collect();
 
         if buf.len() < minimum_length {
@@ -439,7 +447,11 @@ impl AddressSpace<RVA> for &AddressSpaceSlice<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{aspace::AddressSpace, pagemap::PageMapError, rsrc::*};
+    use crate::{
+        aspace::{AddressSpace, MAX_ASCII_LENGTH},
+        pagemap::PageMapError,
+        rsrc::*,
+    };
     use anyhow::Result;
 
     #[test]
@@ -472,6 +484,21 @@ mod tests {
 
         let err = slice.read_ascii(0x4, 1).unwrap_err();
         assert!(err.is::<PageMapError>());
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_ascii_long_run() -> Result<()> {
+        // .text of cpp1 starts at file offset 0x400 and RVA 0x11000.
+        let mut buf = get_buf(Rsrc::CPP1);
+        assert_eq!(&buf[0x400..0x408], &[0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xe9, 0x36, 0x26]);
+        buf[0x400..0x2400].fill(b'A');
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+
+        let s = aspace.relative.read_ascii(0x11000, 1)?;
+        assert_eq!(s.len(), MAX_ASCII_LENGTH);
 
         Ok(())
     }
