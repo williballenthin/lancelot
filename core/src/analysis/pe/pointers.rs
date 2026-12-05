@@ -94,7 +94,10 @@ pub fn find_pe_nonrelocated_executable_pointers(pe: &PE) -> Result<Vec<VA>> {
         .into_iter()
         .filter(|&(src, dst)| {
             let mut buf = [0u8; 3];
-            if pe.module.address_space.read_into(dst - 3, &mut buf).is_ok() {
+            if dst
+                .checked_sub(3)
+                .is_some_and(|prev| pe.module.address_space.read_into(prev, &mut buf).is_ok())
+            {
                 // va - 3
                 if buf[0] == RETN {
                     return true;
@@ -177,6 +180,23 @@ mod tests {
         assert!(functions.iter().any(|&function| function == 0x45CC62));
         assert!(functions.iter().any(|&function| function == 0x45D028));
         assert!(functions.iter().any(|&function| function == 0x45D16A));
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_pointer_to_address_0() -> Result<()> {
+        // set the ImageBase of k32 (file offset 0x118) to 0
+        // and the RVA of .text (file offset 0x1fc) to 0,
+        // so the zero values in the sections point to the start of .text.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        assert_eq!(&buf[0x1fc..0x200], &0x1000u32.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&0u64.to_le_bytes());
+        buf[0x1fc..0x200].copy_from_slice(&0u32.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        super::find_pe_nonrelocated_executable_pointers(&pe)?;
 
         Ok(())
     }

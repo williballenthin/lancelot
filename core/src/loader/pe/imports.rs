@@ -84,6 +84,9 @@ impl std::fmt::Debug for IMAGE_IMPORT_BY_NAME {
 pub fn get_import_directory(pe: &PE) -> Result<Option<VA>> {
     if let Some(opt) = pe.optional_header {
         if let Some(import_directory) = opt.data_directories.get_import_table() {
+            if import_directory.virtual_address == 0 {
+                return Ok(None);
+            }
             let base_address = pe.module.address_space.base_address;
             return Ok(Some(base_address + import_directory.virtual_address as RVA));
         }

@@ -1,4 +1,5 @@
 use std::{
+    borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::{Not, RangeBounds},
 };
@@ -158,6 +159,12 @@ impl InstructionIndex {
             };
 
             if self.insns_by_address.contains_key(&va) {
+                continue;
+            }
+
+            if !module.is_in_image(va) {
+                // bytes that are not in the file, like the zero-filled end of a section, are not code.
+                log::debug!("cfg: not in image: {:#x}", va);
                 continue;
             }
 
@@ -816,8 +823,24 @@ impl CFG {
     }
 
     pub fn get_reaches_to(&self, va: VA) -> impl Iterator<Item = &BasicBlock> + '_ {
-        let mut seen: BTreeSet<VA> = Default::default();
+        self.walk_reaches_to(va, BTreeSet::new())
+    }
 
+    /// like [`CFG::get_reaches_to`], but skip the basic blocks in `seen`,
+    /// and add each basic block that the walk visits to `seen`.
+    pub fn get_reaches_to_unseen<'a>(
+        &'a self,
+        va: VA,
+        seen: &'a mut BTreeSet<VA>,
+    ) -> impl Iterator<Item = &'a BasicBlock> + 'a {
+        self.walk_reaches_to(va, seen)
+    }
+
+    fn walk_reaches_to<'a, S: BorrowMut<BTreeSet<VA>> + 'a>(
+        &'a self,
+        va: VA,
+        mut seen: S,
+    ) -> impl Iterator<Item = &'a BasicBlock> + 'a {
         let mut queue: VecDeque<VA> = Default::default();
         if self.basic_blocks.blocks_by_address.contains_key(&va) {
             queue.push_back(va);
@@ -825,7 +848,7 @@ impl CFG {
 
         std::iter::from_fn(move || loop {
             let bbva = queue.pop_front()?;
-            if seen.contains(&bbva) {
+            if seen.borrow_mut().contains(&bbva) {
                 continue;
             }
 
@@ -838,7 +861,7 @@ impl CFG {
                 queue.push_back(pred);
             }
 
-            seen.insert(bbva);
+            seen.borrow_mut().insert(bbva);
             return Some(bb);
         })
     }
@@ -895,19 +918,54 @@ impl CFG {
     // it does not remove flows "upwards".
     //
     // records the addresses whose flows changed in `changes`.
+    //
+    // the pending work is on the heap, not the call stack,
+    // because a chain of fallthroughs can be very long.
+    // the work is done depth first:
+    // the flows from a target are pruned in their order,
+    // and then the target is removed.
     fn prune_flow(&mut self, va: VA, flow: &Flow, changes: &mut Changes) {
+        enum Work {
+            Prune(VA, Flow),
+            Remove(VA),
+        }
+
+        let mut work: Vec<Work> = vec![Work::Prune(va, *flow)];
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Prune(va, flow) => {
+                    if let Some(target) = self.prune_one_flow(va, &flow, changes) {
+                        work.push(Work::Remove(target));
+                        // the target may not be an instruction at all:
+                        // a fallthrough or jump to bytes that didn't decode has a
+                        // flows_by_dst entry but no instruction and no flows of its own.
+                        if let Some(flows) = self.flows.flows_by_src.get(&target) {
+                            work.extend(flows.iter().rev().map(|&flow| Work::Prune(target, flow)));
+                        }
+                    }
+                }
+                Work::Remove(target) => {
+                    if let Some(insn) = self.insns.insns_by_address.remove(&target) {
+                        changes.removed.insert(target, insn.length);
+                    }
+                    self.flows.flows_by_src.remove(&target);
+                    self.flows.flows_by_dst.remove(&target);
+                    // TODO: this won't break a cycle/loop. but that sounds generally
+                    // hard.
+                }
+            }
+        }
+    }
+
+    // remove one flow from a given address, as described for `prune_flow`.
+    //
+    // returns the target when it is now unreferenced,
+    // and then the caller must prune its flows and remove it.
+    fn prune_one_flow(&mut self, va: VA, flow: &Flow, changes: &mut Changes) -> Option<VA> {
         // remove flow from insn[va].flows
         // remove flow from flows.flows_by_src[va]
         // remove flow from flows.flows_by_dst[va]
-        // if the target is now unreferenced:
-        //   - recurse prune target instruction flows, and
-        //   - remove target instruction
-        //
-        // at the moment, it removes flows recursively "downwards",
-        // that is, following flows from src to dst.
-        //
-        // it does not remove flows "upwards".
-        // this might be interesting, but not considered here.
+        // if the target is now unreferenced, return it.
 
         log::debug!("cfg: prune: {:x?} at {:#x}", flow, va);
 
@@ -953,10 +1011,10 @@ impl CFG {
 
             // indirect: we're good, no recurse necessary.
             Flow::Call(Target::Indirect(_)) => {
-                return;
+                return None;
             }
             Flow::UnconditionalJump(Target::Indirect(_)) => {
-                return;
+                return None;
             }
         };
 
@@ -974,27 +1032,14 @@ impl CFG {
                 // if the call is pruned as noret, the jump goes, but the
                 // function (found via its pdata entry) must not.
                 log::debug!("cfg: prune: {:x?} at {:#x}: target: {:#x}: root", flow, va, target);
-                return;
+                return None;
             }
 
             log::debug!("cfg: prune: {:x?} at {:#x}: target: {:#x}: now empty", flow, va, target);
-            // the target may not be an instruction at all:
-            // a fallthrough or jump to bytes that didn't decode has a
-            // flows_by_dst entry but no instruction and no flows of its own.
-            if let Some(flows) = self.flows.flows_by_src.get(&target).cloned() {
-                for flow in flows.iter() {
-                    self.prune_flow(target, flow, changes);
-                }
-            }
-
-            if let Some(insn) = self.insns.insns_by_address.remove(&target) {
-                changes.removed.insert(target, insn.length);
-            }
-            self.flows.flows_by_src.remove(&target);
-            self.flows.flows_by_dst.remove(&target);
-            // TODO: this won't break a cycle/loop. but that sounds generally
-            // hard.
+            return Some(target);
         }
+
+        None
     }
 
     // prune fallthrough flows from the given call instruction,
@@ -1334,6 +1379,31 @@ mod tests {
 
         assert!(insns.insns_by_address.contains_key(&0x401FFF));
         assert_eq!(insns.insns_by_address.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn fallthrough_past_raw_data() -> Result<()> {
+        // shrink the .text raw data of nop.exe from 0x5000 to 0x4000 bytes,
+        // so that RVA 0x5000-0x6000 of .text is zero-filled and not in the file.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1e0..0x1e4], &0x5000u32.to_le_bytes());
+        buf[0x1e0..0x1e4].copy_from_slice(&0x4000u32.to_le_bytes());
+        // put six NOPs at the end of the raw data, at RVA 0x4ffa.
+        assert_eq!(&buf[0x4ffa..0x5000], b"\x20\x75\x08\xA1\xC4\x88");
+        buf[0x4ffa..0x5000].copy_from_slice(&[0x90; 6]);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let mut insns: InstructionIndex = Default::default();
+        insns.build_index(&pe.module, 0x404ffa)?;
+
+        assert_eq!(insns.insns_by_address.len(), 6);
+        assert!(insns.insns_by_address.range(0x405000..).next().is_none());
+        assert_eq!(
+            insns.insns_by_address[&0x404fff].successors.as_slice(),
+            &[Flow::Fallthrough(0x405000)]
+        );
 
         Ok(())
     }
