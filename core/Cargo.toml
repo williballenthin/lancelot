@@ -23,7 +23,6 @@ anyhow = "1"
 thiserror = "2"
 regex = "1"
 smallvec = "1"
-widestring = "1.0"
 nu-ansi-term = "0.50"
 chrono = { version = "0.4", features = ["clock"], default-features = false}
 

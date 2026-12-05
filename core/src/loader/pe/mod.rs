@@ -5,7 +5,6 @@ use log::debug;
 use thiserror::Error;
 
 pub mod imports;
-pub mod rsrc;
 
 use crate::{
     arch::Arch,
