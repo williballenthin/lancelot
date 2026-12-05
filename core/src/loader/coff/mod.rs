@@ -86,7 +86,13 @@ const PAGE_SIZE: u64 = 0x1000;
 /// the section should be mapped starting at `vstart`.
 /// the physical range is clamped to the `file_size` bytes of the file.
 fn load_coff_section(section: &object::read::Section, vstart: VA, file_size: u64) -> Result<Section> {
-    let section_name = String::from_utf8_lossy(section.name_bytes()?).into_owned();
+    let section_name = match section.name_bytes() {
+        Ok(name) => String::from_utf8_lossy(name).into_owned(),
+        Err(e) => {
+            warn!("coff: section {}: invalid name: {}", section.index().0, e);
+            format!("<section {}>", section.index().0)
+        }
+    };
     let trimmed_name = section_name.trim_end_matches('\u{0}').trim_end();
     let name = trimmed_name
         .split_once('\u{0}')
@@ -820,6 +826,34 @@ mod tests {
         assert!(coff.module.is_in_image(file_end - 1));
         assert!(!coff.module.is_in_image(file_end));
         assert_eq!(coff.module.address_space.read_u8(file_end)?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_long_name_offset_out_of_range() -> Result<()> {
+        let mut buf = get_buf(Rsrc::POSTDLLMAIN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let ilfixup = get_section_by_name(&coff.module, ".rdata$ilfixup")
+            .unwrap()
+            .virtual_range
+            .clone();
+        let ilfixup_bytes = coff.module.address_space.read_bytes(ilfixup.start, 8)?;
+
+        // Name of the section header of section 13, the first .rdata$ilfixup.
+        assert_eq!(&buf[0x1F4..0x1FC], b"/1034\0\0\0");
+        buf[0x1F4..0x1FC].copy_from_slice(b"/9999999");
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let section = get_section_by_name(&coff.module, "<section 13>").unwrap();
+        assert_eq!(section.virtual_range, ilfixup);
+        assert_eq!(coff.module.address_space.read_bytes(ilfixup.start, 8)?, ilfixup_bytes);
+        assert_ne!(
+            get_section_by_name(&coff.module, ".rdata$ilfixup")
+                .unwrap()
+                .virtual_range,
+            ilfixup
+        );
 
         Ok(())
     }
