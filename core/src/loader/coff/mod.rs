@@ -434,9 +434,19 @@ fn get_coff_fixups(
         };
         let current_section = &module.sections[current_section];
 
+        let section_size = current_section.virtual_range.end - current_section.virtual_range.start;
+
         // reloc_rva: the place that needs to be updated.
         // reloc: the thing to be done at that place.
         for (reloc_rva, reloc) in section.relocations() {
+            if reloc_rva.saturating_add(u64::from(reloc.size() / 8)) > section_size {
+                warn!(
+                    "coff: reloc: {}+{:#x} is outside the section",
+                    current_section.name, reloc_rva
+                );
+                continue;
+            }
+
             // reloc_va: the place that needs to be updated.
             let reloc_va: VA = current_section.virtual_range.start + reloc_rva;
 
@@ -920,6 +930,33 @@ mod tests {
         // Type of the first relocation of .text$mn.
         // IMAGE_REL_I386_DIR32 to IMAGE_REL_I386_DIR16.
         assert_first_textmn_reloc_skipped(0x4BEE, &[0x06, 0x00], &[0x01, 0x00])
+    }
+
+    #[test]
+    fn reloc_outside_section() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+        let gfids = get_section_by_name(&coff.module, ".gfids$y")
+            .unwrap()
+            .virtual_range
+            .start;
+        assert_eq!(gfids, textmn + 0x3000);
+        let gfids_bytes = coff.module.address_space.read_bytes(gfids, 8)?;
+        let relocated = coff.module.address_space.read_bytes(textmn + 0x62, 4)?;
+
+        // VirtualAddress of the first relocation of .text$mn, a section of 0xAE bytes.
+        assert_eq!(&buf[0x4BE6..0x4BEA], &[0x06, 0x00, 0x00, 0x00]);
+        buf[0x4BE6..0x4BEA].copy_from_slice(&[0x00, 0x30, 0x00, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(coff.module.address_space.read_bytes(gfids, 8)?, gfids_bytes);
+        assert_eq!(coff.module.address_space.read_bytes(textmn + 0x62, 4)?, relocated);
+
+        Ok(())
     }
 
     #[test]
