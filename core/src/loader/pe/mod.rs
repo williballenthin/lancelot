@@ -197,6 +197,7 @@ fn load_pe_section(
     base_address: VA,
     section_alignment: u64,
     section: &goblin::pe::section_table::SectionTable,
+    file_size: u64,
 ) -> Result<Section> {
     let section_name = String::from_utf8_lossy(&section.name[..]).into_owned();
 
@@ -235,12 +236,12 @@ fn load_pe_section(
 
     Ok(Section {
         physical_range: std::ops::Range {
-            start: section.pointer_to_raw_data as u64,
+            start: (section.pointer_to_raw_data as u64).min(file_size),
             // widen to u64 *before* adding: a malformed PE can specify a
             // `size_of_raw_data` (e.g. 0xFFFFFFFF) that overflows the u32 sum,
             // yielding `end < start` and later panicking when used to slice
             // the input buffer. see flare-floss#1346.
-            end:   section.pointer_to_raw_data as u64 + section.size_of_raw_data as u64,
+            end:   (section.pointer_to_raw_data as u64 + section.size_of_raw_data as u64).min(file_size),
         },
         virtual_range: std::ops::Range {
             start: base_address + section.virtual_address as u64,
@@ -281,9 +282,10 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
         return Err(PEError::MalformedPEFile("SectionAlignment is 0".to_string()).into());
     }
 
+    let file_size = buf.len() as u64;
     let mut sections = vec![load_pe_header(buf, &pe, base_address)?];
     for section in pe.sections.iter() {
-        sections.push(load_pe_section(base_address, section_alignment, section)?);
+        sections.push(load_pe_section(base_address, section_alignment, section, file_size)?);
     }
 
     let max_address = sections.iter().map(|sec| sec.virtual_range.end).max().unwrap();
@@ -293,18 +295,8 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     let mut address_space = RelativeAddressSpace::with_capacity(max_page_address);
 
     for section in sections.iter() {
-        let pstart = section.physical_range.start as usize;
-        let pend = section.physical_range.end as usize;
-
-        let (psize, pbuf) = if pstart >= buf.len() {
-            (0, &[] as &[u8])
-        } else if pend > buf.len() {
-            (buf.len() - pstart, &buf[pstart..])
-        } else {
-            let psize = pend - pstart;
-            let pbuf = &buf[pstart..pend];
-            (psize, pbuf)
-        };
+        let pbuf = &buf[section.physical_range.start as usize..section.physical_range.end as usize];
+        let psize = pbuf.len();
 
         // the section range contains VAs,
         // while we're writing to the RelativeAddressSpace.
@@ -535,6 +527,26 @@ mod tests {
         assert!(pe.module.is_in_image(0x1_4001_C1FF));
         assert!(!pe.module.is_in_image(0x1_4001_C200));
         assert!(!pe.module.is_in_image(0x1_4001_CFFF));
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_past_end_of_file() -> Result<()> {
+        // VirtualSize and SizeOfRawData of .reloc, the last section of k32.
+        // its raw data starts at file offset 0xAC000, and the file has 0xAFEF8 bytes.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(buf.len(), 0xAFEF8);
+        assert_eq!(&buf[0x2C0..0x2C4], &0x24Cu32.to_le_bytes());
+        assert_eq!(&buf[0x2C8..0x2CC], &0x400u32.to_le_bytes());
+        buf[0x2C0..0x2C4].copy_from_slice(&0x10000u32.to_le_bytes());
+        buf[0x2C8..0x2CC].copy_from_slice(&0x10000u32.to_le_bytes());
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let reloc = 0x1_800B_1000;
+        assert!(pe.module.is_in_image(reloc + 0x3EF7));
+        assert!(!pe.module.is_in_image(reloc + 0x3EF8));
+        assert_eq!(pe.module.address_space.read_u8(reloc + 0x3EF8)?, 0);
 
         Ok(())
     }
