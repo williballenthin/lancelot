@@ -5,8 +5,6 @@ use log::debug;
 use thiserror::Error;
 
 pub mod imports;
-pub mod reloc;
-pub mod rsrc;
 
 use crate::{
     arch::Arch,
@@ -102,7 +100,15 @@ fn get_pe(buf: &[u8]) -> Result<goblin::pe::PE<'_>> {
     // Windows loader tolerates, such as tiny.exe with its collapsed header
     // (PE header overlapping the DOS header). in strict mode (the default),
     // goblin 0.9.3+ rejects these.
-    let opts = goblin::pe::options::ParseOptions::default().with_parse_mode(goblin::pe::options::ParseMode::Permissive);
+    // lancelot reads only the headers, sections and exports from goblin,
+    // so do not let goblin parse imports, resources or certificates.
+    // goblin 0.10 has the switch for TLS data but does not read it.
+    let mut opts = goblin::pe::options::ParseOptions::default()
+        .with_parse_mode(goblin::pe::options::ParseMode::Permissive)
+        .with_parse_imports(false)
+        .with_parse_resources(false)
+        .with_parse_tls_data(false);
+    opts.parse_attribute_certificates = false;
     let pe = match goblin::pe::PE::parse_with_opts(buf, &opts) {
         Ok(pe) => pe,
         Err(e) => {
@@ -178,11 +184,18 @@ const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 const PAGE_SIZE: u64 = 0x1000;
 
+/// The loader rejects an image base less than this distance below 2^64, so
+/// that code can add an RVA, a size or an offset in the image to the image
+/// base with `+`. The image ends less than 2^34 above the image base, and a
+/// 32-bit RVA plus a 32-bit size is less than 2^33.
+const MAX_IMAGE_EXTENT: u64 = 1 << 35;
+
 #[allow(clippy::unnecessary_wraps)]
 fn load_pe_section(
     base_address: VA,
     section_alignment: u64,
     section: &goblin::pe::section_table::SectionTable,
+    file_size: u64,
 ) -> Result<Section> {
     let section_name = String::from_utf8_lossy(&section.name[..]).into_owned();
 
@@ -219,14 +232,22 @@ fn load_pe_section(
         base_address + section.virtual_address as u64
     );
 
+    // like pefile: round PointerToRawData down to a sector boundary, unless the
+    // image has a SectionAlignment below the page size.
+    let pointer_to_raw_data = if section_alignment < 0x1000 {
+        section.pointer_to_raw_data as u64
+    } else {
+        section.pointer_to_raw_data as u64 & !0x1FF
+    };
+
     Ok(Section {
         physical_range: std::ops::Range {
-            start: section.pointer_to_raw_data as u64,
+            start: pointer_to_raw_data.min(file_size),
             // widen to u64 *before* adding: a malformed PE can specify a
             // `size_of_raw_data` (e.g. 0xFFFFFFFF) that overflows the u32 sum,
             // yielding `end < start` and later panicking when used to slice
             // the input buffer. see flare-floss#1346.
-            end:   section.pointer_to_raw_data as u64 + section.size_of_raw_data as u64,
+            end:   (pointer_to_raw_data + section.size_of_raw_data as u64).min(file_size),
         },
         virtual_range: std::ops::Range {
             start: base_address + section.virtual_address as u64,
@@ -259,9 +280,18 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     };
     debug!("pe: base address: {:#x}", base_address);
 
+    if base_address.checked_add(MAX_IMAGE_EXTENT).is_none() {
+        return Err(PEError::MalformedPEFile(format!("ImageBase {base_address:#x} is too high")).into());
+    }
+
+    if section_alignment == 0 {
+        return Err(PEError::MalformedPEFile("SectionAlignment is 0".to_string()).into());
+    }
+
+    let file_size = buf.len() as u64;
     let mut sections = vec![load_pe_header(buf, &pe, base_address)?];
     for section in pe.sections.iter() {
-        sections.push(load_pe_section(base_address, section_alignment, section)?);
+        sections.push(load_pe_section(base_address, section_alignment, section, file_size)?);
     }
 
     let max_address = sections.iter().map(|sec| sec.virtual_range.end).max().unwrap();
@@ -271,18 +301,8 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     let mut address_space = RelativeAddressSpace::with_capacity(max_page_address);
 
     for section in sections.iter() {
-        let pstart = section.physical_range.start as usize;
-        let pend = section.physical_range.end as usize;
-
-        let (psize, pbuf) = if pstart >= buf.len() {
-            (0, &[] as &[u8])
-        } else if pend > buf.len() {
-            (buf.len() - pstart, &buf[pstart..])
-        } else {
-            let psize = pend - pstart;
-            let pbuf = &buf[pstart..pend];
-            (psize, pbuf)
-        };
+        let pbuf = &buf[section.physical_range.start as usize..section.physical_range.end as usize];
+        let psize = pbuf.len();
 
         // the section range contains VAs,
         // while we're writing to the RelativeAddressSpace.
@@ -420,6 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn section_alignment_zero() -> Result<()> {
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x10, 0x00, 0x00]);
+        buf[0x111] = 0x00;
+
+        let err = crate::loader::pe::PE::from_bytes(&buf).err().unwrap();
+        assert!(err.to_string().contains("SectionAlignment"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_alignment_one() -> Result<()> {
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x10, 0x00, 0x00]);
+        buf[0x110] = 0x01;
+        buf[0x111] = 0x00;
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(0x4d, pe.module.address_space.relative.read_u8(0x0)?);
+
+        Ok(())
+    }
+
+    #[test]
     fn mimi() -> Result<()> {
         let buf = get_buf(Rsrc::MIMI);
         let pe = crate::loader::pe::PE::from_bytes(&buf)?;
@@ -488,6 +533,93 @@ mod tests {
         assert!(pe.module.is_in_image(0x1_4001_C1FF));
         assert!(!pe.module.is_in_image(0x1_4001_C200));
         assert!(!pe.module.is_in_image(0x1_4001_CFFF));
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_past_end_of_file() -> Result<()> {
+        // VirtualSize and SizeOfRawData of .reloc, the last section of k32.
+        // its raw data starts at file offset 0xAC000, and the file has 0xAFEF8 bytes.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(buf.len(), 0xAFEF8);
+        assert_eq!(&buf[0x2C0..0x2C4], &0x24Cu32.to_le_bytes());
+        assert_eq!(&buf[0x2C8..0x2CC], &0x400u32.to_le_bytes());
+        buf[0x2C0..0x2C4].copy_from_slice(&0x10000u32.to_le_bytes());
+        buf[0x2C8..0x2CC].copy_from_slice(&0x10000u32.to_le_bytes());
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let reloc = 0x1_800B_1000;
+        assert!(pe.module.is_in_image(reloc + 0x3EF7));
+        assert!(!pe.module.is_in_image(reloc + 0x3EF8));
+        assert_eq!(pe.module.address_space.read_u8(reloc + 0x3EF8)?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_mapping_ends_at_page_boundary() -> Result<()> {
+        // the image of nop.exe ends at 0x40A000.
+        let buf = get_buf(Rsrc::NOP);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert!(pe.module.address_space.read_u8(0x409FFF).is_ok());
+        assert!(pe.module.address_space.read_u8(0x40A000).is_err());
+
+        // swap the section headers of .text (file offset 0x1D0) and .rdata (0x1F8),
+        // so that .rdata is mapped before .text, the section below it.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1D0..0x1D5], b".text");
+        assert_eq!(&buf[0x1F8..0x1FE], b".rdata");
+        let (text, rdata) = buf[0x1D0..0x220].split_at_mut(0x28);
+        text.swap_with_slice(rdata);
+
+        let swapped = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(
+            swapped.module.address_space.read_bytes(0x406000, 0x1000)?,
+            pe.module.address_space.read_bytes(0x406000, 0x1000)?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_pointer_not_sector_aligned() -> Result<()> {
+        // PointerToRawData of .text, the first section of nop.exe.
+        let mut buf = get_buf(Rsrc::NOP);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        assert_eq!(&buf[0x1E4..0x1E8], &0x1000u32.to_le_bytes());
+        buf[0x1E4..0x1E8].copy_from_slice(&0x11FFu32.to_le_bytes());
+
+        let unaligned = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(
+            unaligned.module.address_space.read_bytes(0x401000, 0x5000)?,
+            pe.module.address_space.read_bytes(0x401000, 0x5000)?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_base_too_high() -> Result<()> {
+        // the ImageBase of k32 is at file offset 0x118.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&0xFFFF_FFFF_FFFF_F000u64.to_le_bytes());
+
+        assert!(crate::loader::pe::PE::from_bytes(&buf).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_image_base() -> Result<()> {
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&0xFFFF_F800_0000_0000u64.to_le_bytes());
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(0x5a, pe.module.address_space.read_u8(0xFFFF_F800_0000_0001)?);
 
         Ok(())
     }
