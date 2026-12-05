@@ -521,7 +521,7 @@ fn get_coff_fixups(
                         i,
                         current_section.name,
                         reloc_rva,
-                        symbol.name()?,
+                        symbol.name().unwrap_or("<invalid name>"),
                         target_section.name,
                         target_section.virtual_range.start,
                     );
