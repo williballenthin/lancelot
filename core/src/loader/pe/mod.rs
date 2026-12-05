@@ -186,6 +186,12 @@ const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 const PAGE_SIZE: u64 = 0x1000;
 
+/// The loader rejects an image base less than this distance below 2^64, so
+/// that code can add an RVA, a size or an offset in the image to the image
+/// base with `+`. The image ends less than 2^34 above the image base, and a
+/// 32-bit RVA plus a 32-bit size is less than 2^33.
+const MAX_IMAGE_EXTENT: u64 = 1 << 35;
+
 #[allow(clippy::unnecessary_wraps)]
 fn load_pe_section(
     base_address: VA,
@@ -266,6 +272,10 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
         }
     };
     debug!("pe: base address: {:#x}", base_address);
+
+    if base_address.checked_add(MAX_IMAGE_EXTENT).is_none() {
+        return Err(PEError::MalformedPEFile(format!("ImageBase {base_address:#x} is too high")).into());
+    }
 
     if section_alignment == 0 {
         return Err(PEError::MalformedPEFile("SectionAlignment is 0".to_string()).into());
@@ -525,6 +535,30 @@ mod tests {
         assert!(pe.module.is_in_image(0x1_4001_C1FF));
         assert!(!pe.module.is_in_image(0x1_4001_C200));
         assert!(!pe.module.is_in_image(0x1_4001_CFFF));
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_base_too_high() -> Result<()> {
+        // the ImageBase of k32 is at file offset 0x118.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&0xFFFF_FFFF_FFFF_F000u64.to_le_bytes());
+
+        assert!(crate::loader::pe::PE::from_bytes(&buf).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_image_base() -> Result<()> {
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&0xFFFF_F800_0000_0000u64.to_le_bytes());
+
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(0x5a, pe.module.address_space.read_u8(0xFFFF_F800_0000_0001)?);
 
         Ok(())
     }

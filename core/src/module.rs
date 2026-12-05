@@ -103,8 +103,10 @@ impl Module {
     }
 
     pub fn probe_rva(&self, offset: RVA, perm: Permissions) -> bool {
-        let va = self.address_space.base_address + offset;
-        self.probe_va(va, perm)
+        match self.address_space.base_address.checked_add(offset) {
+            Some(va) => self.probe_va(va, perm),
+            None => false,
+        }
     }
 
     /// Is the memory at the given VA backed by data in the module?

@@ -399,4 +399,27 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn k32_kernel_image_base_thunk_past_end_of_address_space() -> Result<()> {
+        let base: VA = 0xFFFF_F800_0000_0000;
+        let thunk: u64 = 0x7FFF_FFFF_0000_0000;
+
+        // the ImageBase is at file offset 0x118.
+        // the first FirstThunk and OriginalFirstThunk entries are at file offsets 0x76f18 and 0x9cfb0.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        assert_eq!(&buf[0x76f18..0x76f20], &0x9fc8au64.to_le_bytes());
+        assert_eq!(&buf[0x9cfb0..0x9cfb8], &0x9fc8au64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&base.to_le_bytes());
+        buf[0x76f18..0x76f20].copy_from_slice(&thunk.to_le_bytes());
+        buf[0x9cfb0..0x9cfb8].copy_from_slice(&thunk.to_le_bytes());
+        let pe = PE::from_bytes(&buf)?;
+
+        let imports = get_imports(&pe)?;
+        assert!(!imports.contains_key(&(base + 0x78918)));
+        assert!(imports.contains_key(&(base + 0x78920)));
+
+        Ok(())
+    }
 }

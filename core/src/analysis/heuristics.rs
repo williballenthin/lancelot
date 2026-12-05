@@ -251,7 +251,11 @@ pub fn is_pointer(module: &Module, va: VA) -> bool {
 // the given address contains a pointer, as does the previous or next address.
 pub fn is_pointer_table(module: &Module, va: VA) -> bool {
     let psize = module.arch.pointer_size();
-    is_pointer(module, va) && (is_pointer(module, va + psize as u64) || is_pointer(module, va - psize as u64))
+    is_pointer(module, va)
+        && (is_pointer(module, va + psize as u64)
+            || va
+                .checked_sub(psize as u64)
+                .is_some_and(|prev| is_pointer(module, prev)))
 }
 
 /// Is this an instruction that compilers don't emit in user-mode code,
@@ -542,6 +546,26 @@ mod tests {
 
         assert!(super::is_padded_pointer_table(&pe.module, 0x402017 - 15));
         assert!(!super::is_padded_pointer_table(&pe.module, 0x402017 - 16));
+
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_at_address_0() -> anyhow::Result<()> {
+        // set the ImageBase of k32 (file offset 0x118) to 0
+        // and the RVA of .text (file offset 0x1fc) to 0,
+        // then put a pointer to .rdata (RVA 0x76000) at the start of .text (file offset 0x400).
+        let mut buf = crate::rsrc::get_buf(crate::rsrc::Rsrc::K32);
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        assert_eq!(&buf[0x1fc..0x200], &0x1000u32.to_le_bytes());
+        assert_eq!(&buf[0x400..0x410], &[0xCC; 0x10]);
+        buf[0x118..0x120].copy_from_slice(&0u64.to_le_bytes());
+        buf[0x1fc..0x200].copy_from_slice(&0u32.to_le_bytes());
+        buf[0x400..0x408].copy_from_slice(&0x76000u64.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        assert!(super::is_pointer(&pe.module, 0x0));
+        assert!(!super::is_pointer_table(&pe.module, 0x0));
 
         Ok(())
     }

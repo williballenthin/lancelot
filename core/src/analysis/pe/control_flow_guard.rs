@@ -111,7 +111,7 @@ fn read_cfguard_functions(pe: &PE, load_config_address: VA, ret: &mut Vec<VA>) -
         // it be faster than doing pe.module.with_va().read_i32() on each offset, on
         // large tables.
         //
-        // 4 == sizeof(i32) RVA to function start, both x32 and x64
+        // 4 == sizeof(u32) RVA to function start, both x32 and x64
         let cfg_table_entry_size: usize = 4 + stride;
         let cfg_table_len = match usize::try_from(cfg_table_count)
             .ok()
@@ -137,7 +137,7 @@ fn read_cfguard_functions(pe: &PE, load_config_address: VA, ret: &mut Vec<VA>) -
         };
 
         for entry_buf in cfg_table.chunks_exact(cfg_table_entry_size) {
-            let target = pe.module.address_space.base_address + LittleEndian::read_i32(entry_buf) as u64;
+            let target = pe.module.address_space.base_address + LittleEndian::read_u32(entry_buf) as u64;
 
             if pe.module.probe_va(target, Permissions::X) {
                 ret.push(target);
@@ -292,6 +292,20 @@ mod tests {
 
         let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
         assert_eq!(0, fns.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_table_entry_with_high_bit() -> Result<()> {
+        // the first CFG table entry of k32 is at file offset 0x78110.
+        let mut buf = get_buf(Rsrc::K32);
+        assert_eq!(&buf[0x78110..0x78114], &0x1010u32.to_le_bytes());
+        buf[0x78110..0x78114].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        let fns = crate::analysis::pe::control_flow_guard::find_pe_cfguard_functions(&pe)?;
+        assert!(!fns.contains(&(0x1_8000_0000 + 0xFFFF_FFF0)));
 
         Ok(())
     }
