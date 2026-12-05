@@ -154,13 +154,17 @@ impl<T: Default + Copy> PageMap<T> {
     /// d.writezx(0x0, &[0x1, ]).expect("failed to write");
     /// assert_eq!(d.get(0x0), Some(0x1));
     /// assert_eq!(d.get(0x1), Some(0x0));
+    ///
+    /// d.writezx(0x1000, &[0x1; 0x1000]).expect("failed to write");
+    /// assert_eq!(d.probe(0x1000), true);
+    /// assert_eq!(d.probe(0x2000), false);
     /// ```
     pub fn writezx(&mut self, rva: RVA, items: &[T]) -> Result<()> {
         if page_offset(rva) != 0 {
             panic!("RVA must be page aligned");
         }
 
-        let empty_count = PAGE_SIZE - page_offset(items.len() as u64);
+        let empty_count = (PAGE_SIZE - page_offset(items.len() as u64)) % PAGE_SIZE;
         let mut padded_items = Vec::with_capacity(items.len() + empty_count);
         padded_items.extend(items);
         padded_items.extend(&vec![Default::default(); empty_count]);

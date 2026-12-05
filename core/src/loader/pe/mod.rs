@@ -550,6 +550,31 @@ mod tests {
     }
 
     #[test]
+    fn section_mapping_ends_at_page_boundary() -> Result<()> {
+        // the image of nop.exe ends at 0x40A000.
+        let buf = get_buf(Rsrc::NOP);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert!(pe.module.address_space.read_u8(0x409FFF).is_ok());
+        assert!(pe.module.address_space.read_u8(0x40A000).is_err());
+
+        // swap the section headers of .text (file offset 0x1D0) and .rdata (0x1F8),
+        // so that .rdata is mapped before .text, the section below it.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1D0..0x1D5], b".text");
+        assert_eq!(&buf[0x1F8..0x1FE], b".rdata");
+        let (text, rdata) = buf[0x1D0..0x220].split_at_mut(0x28);
+        text.swap_with_slice(rdata);
+
+        let swapped = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(
+            swapped.module.address_space.read_bytes(0x406000, 0x1000)?,
+            pe.module.address_space.read_bytes(0x406000, 0x1000)?
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn image_base_too_high() -> Result<()> {
         // the ImageBase of k32 is at file offset 0x118.
         let mut buf = get_buf(Rsrc::K32);

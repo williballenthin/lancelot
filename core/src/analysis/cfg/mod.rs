@@ -1353,9 +1353,7 @@ mod tests {
         // unconditionally read 0x10 bytes, which failed when the read crossed
         // into the unmapped subsequent page.
         //
-        // note that the loaders map sections via `writezx`, which pads a full
-        // extra zero page after page-aligned data, hiding this case. so map
-        // exactly one page by hand, with a RET as the very last byte.
+        // map exactly one page, with a RET as the very last byte.
         let mut code = vec![0xCCu8; PAGE_SIZE];
         code[PAGE_SIZE - 1] = 0xC3; // RET
 
