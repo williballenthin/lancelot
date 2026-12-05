@@ -232,14 +232,22 @@ fn load_pe_section(
         base_address + section.virtual_address as u64
     );
 
+    // like pefile: round PointerToRawData down to a sector boundary, unless the
+    // image has a SectionAlignment below the page size.
+    let pointer_to_raw_data = if section_alignment < 0x1000 {
+        section.pointer_to_raw_data as u64
+    } else {
+        section.pointer_to_raw_data as u64 & !0x1FF
+    };
+
     Ok(Section {
         physical_range: std::ops::Range {
-            start: (section.pointer_to_raw_data as u64).min(file_size),
+            start: pointer_to_raw_data.min(file_size),
             // widen to u64 *before* adding: a malformed PE can specify a
             // `size_of_raw_data` (e.g. 0xFFFFFFFF) that overflows the u32 sum,
             // yielding `end < start` and later panicking when used to slice
             // the input buffer. see flare-floss#1346.
-            end:   (section.pointer_to_raw_data as u64 + section.size_of_raw_data as u64).min(file_size),
+            end:   (pointer_to_raw_data + section.size_of_raw_data as u64).min(file_size),
         },
         virtual_range: std::ops::Range {
             start: base_address + section.virtual_address as u64,
@@ -569,6 +577,24 @@ mod tests {
         assert_eq!(
             swapped.module.address_space.read_bytes(0x406000, 0x1000)?,
             pe.module.address_space.read_bytes(0x406000, 0x1000)?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_pointer_not_sector_aligned() -> Result<()> {
+        // PointerToRawData of .text, the first section of nop.exe.
+        let mut buf = get_buf(Rsrc::NOP);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        assert_eq!(&buf[0x1E4..0x1E8], &0x1000u32.to_le_bytes());
+        buf[0x1E4..0x1E8].copy_from_slice(&0x11FFu32.to_le_bytes());
+
+        let unaligned = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(
+            unaligned.module.address_space.read_bytes(0x401000, 0x5000)?,
+            pe.module.address_space.read_bytes(0x401000, 0x5000)?
         );
 
         Ok(())
