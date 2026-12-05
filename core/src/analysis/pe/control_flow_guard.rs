@@ -142,6 +142,9 @@ fn read_cfguard_functions(pe: &PE, load_config_address: VA, ret: &mut Vec<VA>) -
             if pe.module.probe_va(target, Permissions::X) {
                 ret.push(target);
             } else {
+                // The PE documentation requires a sorted table and gives no rule for an entry
+                // whose target is not executable. No public source states what the Windows
+                // loader does with such an entry. So be conservative: trust no entry after it.
                 debug!("unexpected non-executable CFG target: {:#x}", target);
                 break;
             }
