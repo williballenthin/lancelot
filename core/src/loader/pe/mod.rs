@@ -121,10 +121,8 @@ fn get_pe(buf: &[u8]) -> Result<goblin::pe::PE<'_>> {
         }
     };
 
-    if let Some(opt) = pe.header.optional_header {
-        if opt.data_directories.get_clr_runtime_header().is_some() {
-            return Err(PEError::FormatNotSupported(".NET assembly".to_string()).into());
-        }
+    if pe.clr_data.is_some_and(|clr| clr.is_valid()) {
+        return Err(PEError::FormatNotSupported(".NET assembly".to_string()).into());
     }
     Ok(pe)
 }
@@ -194,6 +192,7 @@ const MAX_IMAGE_EXTENT: u64 = 1 << 35;
 fn load_pe_section(
     base_address: VA,
     section_alignment: u64,
+    file_alignment: u64,
     section: &goblin::pe::section_table::SectionTable,
     file_size: u64,
 ) -> Result<Section> {
@@ -226,11 +225,19 @@ fn load_pe_section(
         perms.insert(Permissions::X);
     }
 
-    debug!(
-        "pe: section: {} at {:#x}",
-        name,
-        base_address + section.virtual_address as u64
-    );
+    // like pefile: round VirtualAddress down to the SectionAlignment, or to the
+    // FileAlignment when the SectionAlignment is below the page size.
+    let alignment = if section_alignment < 0x1000 {
+        file_alignment
+    } else {
+        section_alignment
+    };
+    let virtual_address = match alignment {
+        0 => section.virtual_address as u64,
+        alignment => section.virtual_address as u64 / alignment * alignment,
+    };
+
+    debug!("pe: section: {} at {:#x}", name, base_address + virtual_address);
 
     // like pefile: round PointerToRawData down to a sector boundary, unless the
     // image has a SectionAlignment below the page size.
@@ -250,8 +257,8 @@ fn load_pe_section(
             end:   (pointer_to_raw_data + section.size_of_raw_data as u64).min(file_size),
         },
         virtual_range: std::ops::Range {
-            start: base_address + section.virtual_address as u64,
-            end:   base_address + section.virtual_address as u64 + virtual_size,
+            start: base_address + virtual_address,
+            end:   base_address + virtual_address + virtual_size,
         },
         permissions: perms,
         name,
@@ -268,14 +275,15 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     };
     debug!("pe: arch: {:?}", arch);
 
-    let (base_address, section_alignment) = match pe.header.optional_header {
+    let (base_address, section_alignment, file_alignment) = match pe.header.optional_header {
         Some(opt) => (
             opt.windows_fields.image_base,
             opt.windows_fields.section_alignment as u64,
+            opt.windows_fields.file_alignment as u64,
         ),
         _ => {
             debug!("pe: base address: using default: 0x40:000");
-            (0x40_0000, PAGE_SIZE)
+            (0x40_0000, PAGE_SIZE, PAGE_SIZE)
         }
     };
     debug!("pe: base address: {:#x}", base_address);
@@ -291,7 +299,13 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
     let file_size = buf.len() as u64;
     let mut sections = vec![load_pe_header(buf, &pe, base_address)?];
     for section in pe.sections.iter() {
-        sections.push(load_pe_section(base_address, section_alignment, section, file_size)?);
+        sections.push(load_pe_section(
+            base_address,
+            section_alignment,
+            file_alignment,
+            section,
+            file_size,
+        )?);
     }
 
     let max_address = sections.iter().map(|sec| sec.virtual_range.end).max().unwrap();
@@ -309,6 +323,14 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
         // so shift down by `base_address`.
         let vstart = section.virtual_range.start;
         let rstart = vstart - base_address;
+        if aspace::page_offset(rstart) != 0 {
+            // see discussion in #66
+            // Microsoft says its ok to have non-page aligned sections in memory.
+            // but this would require a lot of work to support here.
+            // so... we bail.
+            return Err(PEError::FormatNotSupported("non-page aligned section".to_string()).into());
+        }
+
         let vsize = util::align(
             section.virtual_range.end - section.virtual_range.start,
             section_alignment,
@@ -327,14 +349,6 @@ fn load_pe(buf: &[u8]) -> Result<PE> {
             // psize > vsize, but vsize wins, so we only read a subset of physical data.
             let src = &pbuf[0..vsize as usize];
             vbuf.copy_from_slice(src);
-        }
-
-        if aspace::page_offset(rstart) != 0 {
-            // see discussion in #66
-            // Microsoft says its ok to have non-page aligned sections in memory.
-            // but this would require a lot of work to support here.
-            // so... we bail.
-            return Err(PEError::FormatNotSupported("non-page aligned section".to_string()).into());
         }
 
         address_space.map.writezx(rstart, &vbuf)?;
@@ -596,6 +610,38 @@ mod tests {
             unaligned.module.address_space.read_bytes(0x401000, 0x5000)?,
             pe.module.address_space.read_bytes(0x401000, 0x5000)?
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_virtual_address_not_aligned() -> Result<()> {
+        // VirtualAddress of .data, the third section of nop.exe.
+        let mut buf = get_buf(Rsrc::NOP);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+
+        assert_eq!(&buf[0x22C..0x230], &0x8000u32.to_le_bytes());
+        buf[0x22C..0x230].copy_from_slice(&0x8200u32.to_le_bytes());
+
+        let unaligned = crate::loader::pe::PE::from_bytes(&buf)?;
+        assert_eq!(
+            unaligned.module.address_space.read_bytes(0x408000, 0x2000)?,
+            pe.module.address_space.read_bytes(0x408000, 0x2000)?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn clr_directory_without_clr_metadata() -> Result<()> {
+        // the CLR runtime header data directory of nop.exe: empty.
+        // point it into .text, which has no CLR metadata.
+        let mut buf = get_buf(Rsrc::NOP);
+        assert_eq!(&buf[0x1C0..0x1C8], &[0u8; 8]);
+        buf[0x1C0..0x1C4].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[0x1C4..0x1C8].copy_from_slice(&0x48u32.to_le_bytes());
+
+        crate::loader::pe::PE::from_bytes(&buf)?;
 
         Ok(())
     }
