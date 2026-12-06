@@ -54,9 +54,12 @@ impl<T: Default + Copy> Default for Page<T> {
 /// contiguous indices. At the moment, indices are `RVA`.
 ///
 /// Lookups should be quick, as they boil down to just a couple dereferences.
+///
+/// There is one pointer for each page of the address range, and it is null
+/// when the page is not mapped. Each mapped page is its own heap allocation.
 #[derive(Clone)]
 pub struct PageMap<T: Default + Copy> {
-    pages: Vec<Option<Page<T>>>,
+    pages: Vec<Option<Box<Page<T>>>>,
 }
 
 impl<T: Default + Copy> PageMap<T> {
@@ -92,7 +95,10 @@ impl<T: Default + Copy> PageMap<T> {
             return Err(PageMapError::NotMapped.into());
         }
 
-        self.pages[page(rva)] = Some(Page::new(items));
+        match &mut self.pages[page(rva)] {
+            Some(page) => page.elements.copy_from_slice(items),
+            slot => *slot = Some(Box::new(Page::new(items))),
+        }
 
         Ok(())
     }
