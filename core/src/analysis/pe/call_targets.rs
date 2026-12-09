@@ -38,7 +38,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 
-use crate::{analysis::dis, aspace::AddressSpace, loader::pe::PE, module::Permissions, util, VA};
+use crate::{analysis::dis, aspace::AddressSpace, loader::pe::PE, module::Permissions, VA};
 
 pub fn find_pe_call_targets(pe: &PE) -> Result<BTreeSet<VA>> {
     let mut ret = BTreeSet::default();
@@ -108,20 +108,15 @@ pub fn find_pe_call_targets(pe: &PE) -> Result<BTreeSet<VA>> {
                             //         is_relative: true,
                             //         value: 26,
                             //       },
-                            let imm = if imm.is_signed {
-                                util::u64_i64(imm.value)
-                            } else {
-                                imm.value as i64
-                            };
-
-                            if imm == 0 {
+                            if imm.value == 0 {
                                 debug!("call targets: {insn_va:#x}: call $+5 skipped");
                                 continue;
                             }
 
-                            let target = (insn_va + insn.length as u64).wrapping_add_signed(imm);
-                            if pe.module.probe_va(target, Permissions::X) {
-                                ret.insert(target);
+                            if let Some(target) = dis::get_relative_target(insn_va, &insn, op0) {
+                                if pe.module.probe_va(target, Permissions::X) {
+                                    ret.insert(target);
+                                }
                             }
                         } else {
                             debug!("CALL-IMM-ABS: {:#x}", insn_va);

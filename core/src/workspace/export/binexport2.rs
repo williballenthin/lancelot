@@ -18,7 +18,7 @@ use crate::{
     },
     arch::Arch,
     aspace::AddressSpace,
-    module::Permissions,
+    module::{Module, Permissions},
     util,
     workspace::{export::pb, FunctionFlags, Workspace},
     RVA, VA,
@@ -335,7 +335,7 @@ fn collect_vertices(
 }
 
 fn collect_instruction_operands(
-    ws: &dyn Workspace,
+    module: &Module,
     insn_va: VA,
     insn: &dis::DecodedInstruction,
     expressions: &mut ValueIndex<pb::bin_export2::Expression>,
@@ -375,7 +375,7 @@ fn collect_instruction_operands(
                 let mut expression_indexes: Vec<i32> = Default::default();
                 let mut current_expression: Option<i32> = None;
 
-                let psize_in_bits = ws.module().arch.pointer_size() * 8;
+                let psize_in_bits = module.arch.pointer_size() * 8;
 
                 let element_size = match op.element_size {
                     0 => None,
@@ -572,7 +572,8 @@ fn collect_instruction_operands(
                         add_int(
                             expressions,
                             &mut expression_indexes,
-                            util::i64_u64(mem.disp.displacement),
+                            insn.calc_absolute_address(insn_va, op)
+                                .expect("absolute memory operand has an address"),
                             current_expression.unwrap(),
                         );
                     }
@@ -938,7 +939,8 @@ pub fn export_workspace_to_binexport2(
                     &mut data_references,
                 );
 
-                let operand_indexes = collect_instruction_operands(ws, va, &insn, &mut expressions, &mut operands);
+                let operand_indexes =
+                    collect_instruction_operands(ws.module(), va, &insn, &mut expressions, &mut operands);
 
                 instructions.push(pb::bin_export2::Instruction {
                     address:        if offset == 0 { Some(va) } else { None },
@@ -1007,4 +1009,23 @@ pub fn export_workspace_to_binexport2(
     };
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::*;
+
+    #[test]
+    fn operand_absolute_memory_high_address() {
+        // 0:  ff 15 00 10 40 80       call   DWORD PTR ds:0x80401000
+        let module = load_shellcode32(b"\xFF\x15\x00\x10\x40\x80");
+        let insn = read_insn(&module, 0x0);
+        let mut expressions: ExpressionIndex = Default::default();
+        let mut operands: OperandIndex = Default::default();
+        collect_instruction_operands(&module, 0x0, &insn, &mut expressions, &mut operands);
+
+        let immediates: Vec<u64> = expressions.values.iter().filter_map(|e| e.immediate).collect();
+        assert_eq!(immediates, vec![0x80401000]);
+    }
 }

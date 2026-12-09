@@ -88,13 +88,13 @@ fn extract_insn_features(
                 continue;
             }
 
-            let n = match &op.kind {
-                dis::DecodedOperandKind::Imm(imm) => imm.value,
+            let (n, address) = match &op.kind {
+                dis::DecodedOperandKind::Imm(imm) => (imm.value, dis::get_immediate_value(insn, imm)),
                 // maybe also consider: dis::DecodedOperandKind::Mem(mem) => {
                 _ => continue,
             };
 
-            if ws.module().probe_va(n, Permissions::R) {
+            if ws.module().probe_va(address, Permissions::R) {
                 // this is a valid address, so assume its not a constant.
                 continue;
             }
