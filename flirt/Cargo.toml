@@ -42,7 +42,7 @@ name = "decompress_sig"
 required-features = ["cli"]
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 # used by test helpers (init_logging)
 fern = "0.7"
 chrono = { version = "0.4", features = ["std", "clock"], default-features = false }
