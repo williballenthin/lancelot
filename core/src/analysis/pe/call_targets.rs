@@ -38,7 +38,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 
-use crate::{analysis::dis, aspace::AddressSpace, loader::pe::PE, module::Permissions, util, VA};
+use crate::{analysis::dis, aspace::AddressSpace, loader::pe::PE, module::Permissions, VA};
 
 pub fn find_pe_call_targets(pe: &PE) -> Result<BTreeSet<VA>> {
     let mut ret = BTreeSet::default();
@@ -108,20 +108,15 @@ pub fn find_pe_call_targets(pe: &PE) -> Result<BTreeSet<VA>> {
                             //         is_relative: true,
                             //         value: 26,
                             //       },
-                            let imm = if imm.is_signed {
-                                util::u64_i64(imm.value)
-                            } else {
-                                imm.value as i64
-                            };
-
-                            if imm == 0 {
+                            if imm.value == 0 {
                                 debug!("call targets: {insn_va:#x}: call $+5 skipped");
                                 continue;
                             }
 
-                            let target = ((insn_va + insn.length as u64) as i64 + imm) as u64;
-                            if pe.module.probe_va(target, Permissions::X) {
-                                ret.insert(target);
+                            if let Some(target) = dis::get_relative_target(insn_va, &insn, op0) {
+                                if pe.module.probe_va(target, Permissions::X) {
+                                    ret.insert(target);
+                                }
                             }
                         } else {
                             debug!("CALL-IMM-ABS: {:#x}", insn_va);
@@ -198,6 +193,30 @@ mod tests {
 
         let fns = crate::analysis::pe::call_targets::find_pe_call_targets(&pe)?;
         assert_eq!(1772, fns.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn k32_image_crosses_2_63() -> Result<()> {
+        // the ImageBase of k32 is at file offset 0x118.
+        let mut buf = get_buf(Rsrc::K32);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let expected: Vec<u64> = crate::analysis::pe::call_targets::find_pe_call_targets(&pe)?
+            .into_iter()
+            .map(|va| va - 0x1_8000_0000)
+            .collect();
+
+        let base: u64 = 0x7FFF_FFFF_FFFC_0000;
+        assert_eq!(&buf[0x118..0x120], &0x1_8000_0000u64.to_le_bytes());
+        buf[0x118..0x120].copy_from_slice(&base.to_le_bytes());
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let found: Vec<u64> = crate::analysis::pe::call_targets::find_pe_call_targets(&pe)?
+            .into_iter()
+            .map(|va| va - base)
+            .collect();
+
+        assert_eq!(expected, found);
 
         Ok(())
     }

@@ -10,7 +10,7 @@ pub use zydis;
 use crate::{
     arch::Arch,
     module::{Module, Permissions},
-    util, VA,
+    VA,
 };
 
 /// a decoded instruction with all (explicit and implicit) operands.
@@ -173,19 +173,6 @@ pub fn does_insn_fallthrough(insn: &DecodedInstruction) -> bool {
     }
 }
 
-fn print_op(_op: &DecodedOperand) {
-    /*
-    if cfg!(feature = "dump_serde") {
-        use serde_json;
-
-        let s = serde_json::to_string(op).unwrap();
-        println!("op: {}", s);
-    } else {
-    */
-    println!("op: TODO(print_op)");
-    //}
-}
-
 pub fn get_operands(insn: &DecodedInstruction) -> impl Iterator<Item = &DecodedOperand> + '_ {
     insn.operands()
         .iter()
@@ -226,60 +213,18 @@ impl std::fmt::Display for Target {
 // for a memory operand, like `mov eax, [0x401000]`
 // fetch the pointer, rather than the dest,
 // so like `0x401000`.
-#[allow(clippy::if_same_then_else)]
+//
+// zydis computes the pointer for an absolute operand, like `call [0x401000]`,
+// and for an RIP- or EIP-relative operand, like `call [rip+0x10]`,
+// and cuts it to the address width of the instruction.
+// other operands, like `call [eax+4]` or `jmp [0x401000+eax*4]`,
+// can't be resolved without emulation.
 pub fn get_memory_operand_ptr(va: VA, insn: &DecodedInstruction, op: &DecodedOperand) -> Result<Option<VA>> {
-    let mem = match &op.kind {
-        DecodedOperandKind::Mem(mem) => mem,
-        _ => panic!("not a memory operand"),
-    };
-
-    if mem.base == zydis::Register::NONE
-        && mem.index == zydis::Register::NONE
-        && mem.scale == 0
-        && mem.disp.has_displacement
-    {
-        // the operand is a deref of a memory address.
-        // for example: JMP [0x0]
-        // this means: read the ptr from 0x0, and then jump to it.
-        //
-        // we'll have to make some assumptions here:
-        //  - the ptr doesn't change (can detect via mem segment perms)
-        //  - the ptr is fixed up (TODO)
-        //
-        // see doctest: [test simple memory ptr operand]()
-
-        if mem.disp.displacement < 0 {
-            Ok(None)
-        } else {
-            Ok(Some(mem.disp.displacement as VA))
-        }
-    } else if mem.base == zydis::Register::RIP
-        // only valid on x64
-        && mem.index == zydis::Register::NONE
-        && mem.scale == 0
-        && mem.disp.has_displacement
-    {
-        // this is RIP-relative addressing.
-        // it works like a relative immediate,
-        // that is: dst = *(rva + displacement + instruction len)
-
-        match util::va_add_signed(va + insn.length as u64, mem.disp.displacement) {
-            None => Ok(None),
-            Some(ptr) => Ok(Some(ptr)),
-        }
-    } else if mem.base != zydis::Register::NONE {
-        // this is something like `CALL [eax+4]`
-        // can't resolve without emulation
-        // TODO: add test
-        Ok(None)
-    } else if mem.scale > 0 {
-        // this is something like `JMP [0x1000+eax*4]` (32-bit)
-        Ok(None)
-    } else {
-        println!("{va:#x}: get mem op xref");
-        print_op(op);
-        panic!("not supported");
+    if !matches!(op.kind, DecodedOperandKind::Mem(_)) {
+        panic!("not a memory operand");
     }
+
+    Ok(insn.calc_absolute_address(va, op).ok())
 }
 
 // for a memory operand, like `mov eax, [0x401000]`
@@ -331,6 +276,31 @@ pub fn get_pointer_operand_xref(op: &DecodedOperand) -> Result<Option<VA>> {
     Ok(Some(ptr.offset as u64))
 }
 
+/// the target of a relative branch, like `jmp $+5`.
+///
+/// outside of 64-bit mode, the instruction pointer has 32 bits (or 16, which zydis handles),
+/// so the target wraps around at 4 GiB.
+pub fn get_relative_target(va: VA, insn: &DecodedInstruction, op: &DecodedOperand) -> Option<VA> {
+    let dst = insn.calc_absolute_address(va, op).ok()?;
+    if insn.machine_mode == zydis::MachineMode::LONG_64 {
+        Some(dst)
+    } else {
+        Some(dst & 0xFFFF_FFFF)
+    }
+}
+
+/// the value of an absolute immediate operand, cut to the operand width of the instruction.
+///
+/// zydis sign-extends a signed immediate to 64 bits, so in 32-bit code
+/// `push 0x80401000` has the immediate 0xFFFFFFFF80401000.
+pub fn get_immediate_value(insn: &DecodedInstruction, imm: &zydis::ffi::ImmediateInfo) -> u64 {
+    if (1..64).contains(&insn.operand_width) {
+        imm.value & ((1u64 << insn.operand_width) - 1)
+    } else {
+        imm.value
+    }
+}
+
 pub fn get_immediate_operand_xref(
     module: &Module,
     va: VA,
@@ -342,47 +312,20 @@ pub fn get_immediate_operand_xref(
         _ => panic!("not an immediate operand"),
     };
 
-    if imm.is_relative {
-        // the operand is an immediate constant relative to $PC.
-        // destination = $pc + immediate + insn.len
-        //
-        // see doctest: [test relative immediate operand]()
-        //
-        // however, we can rely on zydis to do this calculation for us.
-        // specifically for IMM operands with relative addressing.
-
-        if let Ok(dst) = insn.calc_absolute_address(va, op) {
-            // must be mapped
-            if module.probe_va(dst, Permissions::RWX) {
-                Ok(Some(dst))
-            } else {
-                // invalid address
-                Ok(None)
-            }
-        } else {
-            Ok(None)
+    let dst = if imm.is_relative {
+        match get_relative_target(va, insn, op) {
+            Some(dst) => dst,
+            None => return Ok(None),
         }
     } else {
-        // the operand is an immediate absolute address.
+        get_immediate_value(insn, imm)
+    };
 
-        let dst = if imm.is_signed {
-            let v = util::u64_i64(imm.value);
-            if v < 0 {
-                // obviously this isn't an address if negative.
-                return Ok(None);
-            }
-            v as u64
-        } else {
-            imm.value
-        };
-
-        // must be mapped
-        if module.probe_va(dst, Permissions::RWX) {
-            Ok(Some(dst))
-        } else {
-            // invalid address
-            Ok(None)
-        }
+    // must be mapped
+    if module.probe_va(dst, Permissions::RWX) {
+        Ok(Some(dst))
+    } else {
+        Ok(None)
     }
 }
 
@@ -450,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn test_get_memory_operand_ptr_high_address() {
+        // ff 15 00 10 40 80    call dword ptr [0x80401000]
+        let module = load_shellcode32(b"\xFF\x15\x00\x10\x40\x80");
+        let insn = read_insn(&module, 0x0);
+        let op = get_first_operand(&insn).unwrap();
+        let xref = get_memory_operand_ptr(0x0, &insn, op).unwrap();
+
+        assert_eq!(xref, Some(0x80401000));
+    }
+
+    #[test]
     fn test_get_memory_operand_xref_simple() {
         // 0:  ff 25 06 00 00 00   +->  jmp    DWORD PTR ds:0x6
         // 6:  00 00 00 00         +--  dw     0x0
@@ -510,6 +464,34 @@ mod tests {
         let xref = get_immediate_operand_xref(&module, 0x0, &insn, op).unwrap();
 
         assert!(xref.is_some().not(), "does not have immediate operand");
+    }
+
+    #[test]
+    fn test_get_immediate_operand_xref_high_address() {
+        // 80401000: 68 00 10 40 80    push 0x80401000
+        let module = load_shellcode_at(Arch::X32, b"\x68\x00\x10\x40\x80", 0x80401000);
+        let insn = read_insn(&module, 0x80401000);
+        let op = get_first_operand(&insn).unwrap();
+        let xref = get_immediate_operand_xref(&module, 0x80401000, &insn, op).unwrap();
+
+        assert_eq!(xref, Some(0x80401000));
+    }
+
+    #[test]
+    fn test_get_immediate_operand_xref_relative_wraps() {
+        // FFFFF000: e9 fb 0f 00 00    jmp 0x0
+        let mut module = load_shellcode_at(Arch::X32, b"\xE9\xFB\x0F\x00\x00", 0xFFFFF000);
+        module.sections.push(crate::module::Section {
+            name:           "low".to_string(),
+            permissions:    Permissions::RWX,
+            physical_range: 0x0..0x0,
+            virtual_range:  0x0..0x1000,
+        });
+        let insn = read_insn(&module, 0xFFFFF000);
+        let op = get_first_operand(&insn).unwrap();
+        let xref = get_immediate_operand_xref(&module, 0xFFFFF000, &insn, op).unwrap();
+
+        assert_eq!(xref, Some(0x0));
     }
 
     #[test]

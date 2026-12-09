@@ -54,9 +54,12 @@ impl<T: Default + Copy> Default for Page<T> {
 /// contiguous indices. At the moment, indices are `RVA`.
 ///
 /// Lookups should be quick, as they boil down to just a couple dereferences.
+///
+/// There is one pointer for each page of the address range, and it is null
+/// when the page is not mapped. Each mapped page is its own heap allocation.
 #[derive(Clone)]
 pub struct PageMap<T: Default + Copy> {
-    pages: Vec<Option<Page<T>>>,
+    pages: Vec<Option<Box<Page<T>>>>,
 }
 
 impl<T: Default + Copy> PageMap<T> {
@@ -92,7 +95,10 @@ impl<T: Default + Copy> PageMap<T> {
             return Err(PageMapError::NotMapped.into());
         }
 
-        self.pages[page(rva)] = Some(Page::new(items));
+        match &mut self.pages[page(rva)] {
+            Some(page) => page.elements.copy_from_slice(items),
+            slot => *slot = Some(Box::new(Page::new(items))),
+        }
 
         Ok(())
     }
@@ -154,13 +160,17 @@ impl<T: Default + Copy> PageMap<T> {
     /// d.writezx(0x0, &[0x1, ]).expect("failed to write");
     /// assert_eq!(d.get(0x0), Some(0x1));
     /// assert_eq!(d.get(0x1), Some(0x0));
+    ///
+    /// d.writezx(0x1000, &[0x1; 0x1000]).expect("failed to write");
+    /// assert_eq!(d.probe(0x1000), true);
+    /// assert_eq!(d.probe(0x2000), false);
     /// ```
     pub fn writezx(&mut self, rva: RVA, items: &[T]) -> Result<()> {
         if page_offset(rva) != 0 {
             panic!("RVA must be page aligned");
         }
 
-        let empty_count = PAGE_SIZE - page_offset(items.len() as u64);
+        let empty_count = (PAGE_SIZE - page_offset(items.len() as u64)) % PAGE_SIZE;
         let mut padded_items = Vec::with_capacity(items.len() + empty_count);
         padded_items.extend(items);
         padded_items.extend(&vec![Default::default(); empty_count]);
@@ -381,7 +391,7 @@ impl<T: Default + Copy> PageMap<T> {
     /// errors:
     ///   - PageMapError::NotMapped: if any requested address is not mapped
     pub fn slice_into<'a>(&self, start: RVA, buf: &'a mut [T]) -> Result<&'a [T]> {
-        let end = start + buf.len() as u64;
+        let end = start.checked_add(buf.len() as u64).ok_or(PageMapError::NotMapped)?;
         if page(start) == page(end) {
             self.slice_into_simple(start, buf)
         } else {
@@ -389,7 +399,31 @@ impl<T: Default + Copy> PageMap<T> {
         }
     }
 
+    /// error if any page in the range `[start, end)` is not mapped.
+    fn validate_mapped(&self, start: RVA, end: RVA) -> Result<()> {
+        if start >= end {
+            return Ok(());
+        }
+
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = (end - 1) >> PAGE_SHIFT;
+        if last_page >= self.pages.len() as u64 {
+            return Err(PageMapError::NotMapped.into());
+        }
+
+        if self.pages[first_page as usize..=last_page as usize]
+            .iter()
+            .any(Option::is_none)
+        {
+            return Err(PageMapError::NotMapped.into());
+        }
+
+        Ok(())
+    }
+
     /// fetch the items found in the given range.
+    /// the range is checked before the allocation,
+    /// so the allocation is never larger than the mapped range.
     ///
     /// errors:
     ///   - PageMapError::NotMapped: if any requested address is not mapped
@@ -412,11 +446,10 @@ impl<T: Default + Copy> PageMap<T> {
             panic!("start > end");
         }
 
-        if end - start > usize::MAX as u64 {
-            panic!("slice too large")
-        }
+        self.validate_mapped(start, end)?;
+        let length = usize::try_from(end - start).map_err(|_| PageMapError::NotMapped)?;
 
-        let mut ret = vec![Default::default(); (end - start) as usize];
+        let mut ret = vec![Default::default(); length];
         self.slice_into(start, &mut ret)?;
 
         Ok(ret)

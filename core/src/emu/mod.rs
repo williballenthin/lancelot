@@ -102,6 +102,7 @@ pub struct Emulator {
     pub mem: mmu::MMU,
     pub reg: reg::Registers,
     dis:     zydis::Decoder,
+    arch:    Arch,
 
     // for now, as a user-mode focused emulator,
     // we'll emulate fs/gs segments ourselves.
@@ -139,9 +140,10 @@ impl Emulator {
         decoder.enable_mode(zydis::DecoderMode::CLDEMOTE, false).unwrap();
 
         Emulator {
-            mem:    Default::default(),
-            reg:    Default::default(),
-            dis:    decoder,
+            mem: Default::default(),
+            reg: Default::default(),
+            dis: decoder,
+            arch,
             fsbase: 0,
             gsbase: 0,
         }
@@ -419,32 +421,34 @@ impl Emulator {
 
         // http://www.c-jump.com/CIS77/ASM/Addressing/lecture.html
 
-        let mut addr = 0;
-
-        addr += self.get_segment_address(mem.segment);
+        let mut addr: VA = self.get_segment_address(mem.segment);
 
         if mem.base != NONE {
             if mem.base == RIP {
                 // TODO: if RIP-relative, add insn length.
                 unimplemented!("rip-relative addressing");
             } else {
-                addr += self.read_register(mem.base);
+                addr = addr.wrapping_add(self.read_register(mem.base));
             }
         }
 
         if mem.index != NONE {
-            addr += self.read_register(mem.index) * (mem.scale as u64);
+            addr = addr.wrapping_add(self.read_register(mem.index).wrapping_mul(mem.scale as u64));
         }
 
         if mem.disp.has_displacement {
-            if mem.disp.displacement < 0 {
-                addr -= (-mem.disp.displacement) as u64;
-            } else {
-                addr += mem.disp.displacement as u64;
-            }
+            addr = addr.wrapping_add_signed(mem.disp.displacement);
         }
 
-        addr
+        self.get_address(addr)
+    }
+
+    /// cut the address to the width of the instruction pointer, so that it wraps around like on the CPU.
+    fn get_address(&self, addr: VA) -> VA {
+        match self.arch {
+            Arch::X64 => addr,
+            Arch::X32 => addr & 0xFFFF_FFFF,
+        }
     }
 
     /// Errors:
@@ -514,7 +518,7 @@ impl Emulator {
         Ok(match &src.kind {
             DecodedOperandKind::Imm(imm) => {
                 if imm.is_relative {
-                    self.reg.rip + insn.length as u64 + imm.value
+                    self.get_address(self.reg.rip.wrapping_add(insn.length as u64).wrapping_add(imm.value))
                 } else {
                     imm.value
                 }
@@ -1812,6 +1816,44 @@ mod tests {
         emu.mem.write_u64(0x7060, 0x1122_3344_5566_7788)?;
         emu.step()?;
         assert_eq!(emu.reg.rax(), 0x1122_3344_5566_7788);
+
+        Ok(())
+    }
+
+    #[test]
+    fn address_32_high_displacement() -> Result<()> {
+        // 0:  8b 81 00 10 40 80       mov    eax,DWORD PTR [ecx+0x80401000]
+        let mut emu = emu_from_shellcode32(&b"\x8B\x81\x00\x10\x40\x80"[..]);
+        emu.mem.mmap(0x80401000, 0x1000, Permissions::RW).unwrap();
+        emu.mem.write_u32(0x80401004, 0x1122_3344)?;
+        emu.reg.set_ecx(4);
+        emu.step()?;
+        assert_eq!(emu.reg.eax(), 0x1122_3344);
+
+        Ok(())
+    }
+
+    #[test]
+    fn address_32_wraps() -> Result<()> {
+        // 0:  8b 81 08 50 00 00       mov    eax,DWORD PTR [ecx+0x5008]
+        let mut emu = emu_from_shellcode32(&b"\x8B\x81\x08\x50\x00\x00"[..]);
+        emu.mem.write_u32(0x5000, 0x1122_3344)?;
+        emu.reg.set_ecx(0xFFFF_FFF8);
+        emu.step()?;
+        assert_eq!(emu.reg.eax(), 0x1122_3344);
+
+        Ok(())
+    }
+
+    #[test]
+    fn call_32_backwards() -> Result<()> {
+        // 0:  90                      nop
+        // 1:  e8 fa ff ff ff          call   0x0
+        let mut emu = emu_from_shellcode32(&b"\x90\xE8\xFA\xFF\xFF\xFF"[..]);
+        emu.reg.set_eip(1);
+        emu.step()?;
+        assert_eq!(emu.reg.eip(), 0x0);
+        assert_eq!(emu.mem.read_u32(0x5FFC)?, 0x6);
 
         Ok(())
     }

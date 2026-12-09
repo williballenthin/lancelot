@@ -50,22 +50,28 @@ pub trait AddressSpace<T> {
         }
     }
 
-    fn read_bytes(&self, offset: T, length: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; length];
-        self.read_into(offset, &mut buf)?;
-        Ok(buf)
-    }
+    /// Read `length` bytes at the given offset.
+    ///
+    /// Errors:
+    ///
+    ///   - PageMapError - if any address in the range is not mapped.
+    fn read_bytes(&self, offset: T, length: usize) -> Result<Vec<u8>>;
 
     /// Create an address space thats backed by this address space,
     /// where all reads are relative to the given address.
     fn slice(&self, offset: RVA) -> Result<AddressSpaceSlice<'_>>;
 
-    /// Read a NULL-terminated, ASCII-encoded string at the given offset.
+    /// Read an ASCII string at the given offset.
+    ///
+    /// The string ends before the first NULL byte, the first byte that is not printable ASCII (tab, newline, and
+    /// carriage return are allowed), or the first address that is not mapped. A string longer than `MAX_ASCII_LENGTH`
+    /// bytes is truncated to `MAX_ASCII_LENGTH` bytes.
     ///
     /// Errors:
     ///
-    ///   - PageMapError - if the address is not mapped.
-    ///   - std::str::from_utf8 errors - if the data is not valid utf8
+    ///   - StringTooShort - if the string has fewer than `minimum_length` bytes. This includes an offset that is not
+    ///     mapped.
+    ///   - PageMapError - if the offset cannot be translated into the underlying address space.
     fn read_ascii(&self, offset: T, minimum_length: usize) -> Result<String>;
 }
 
@@ -145,10 +151,17 @@ impl RelativeAddressSpace {
     }
 }
 
+pub const MAX_ASCII_LENGTH: usize = 0x1000;
+
 impl AddressSpace<RVA> for RelativeAddressSpace {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
         self.map.slice_into(offset, buf)?;
         Ok(())
+    }
+
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        let end = offset.checked_add(length as u64).ok_or(PageMapError::NotMapped)?;
+        self.map.slice(offset, end)
     }
 
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
@@ -164,6 +177,7 @@ impl AddressSpace<RVA> for RelativeAddressSpace {
             .map(|c| c.unwrap())
             .take_while(|&c| c != 0)
             .take_while(|&c| c < END_OF_ASCII && (c >= SPACE || c == TAB || c == NEWLINE || c == LINEFEED))
+            .take(MAX_ASCII_LENGTH)
             .collect();
 
         if buf.len() < minimum_length {
@@ -267,6 +281,10 @@ impl AddressSpace<RVA> for &RelativeAddressSpace {
         (*self).read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
         (*self).read_ascii(offset, minimum_length)
     }
@@ -318,6 +336,14 @@ impl AddressSpace<VA> for AbsoluteAddressSpace {
         self.relative.read_into((offset - self.base_address) as RVA, buf)
     }
 
+    fn read_bytes(&self, offset: VA, length: usize) -> Result<Vec<u8>> {
+        if offset < self.base_address {
+            return Err(PageMapError::NotMapped.into());
+        }
+
+        self.relative.read_bytes((offset - self.base_address) as RVA, length)
+    }
+
     fn read_ascii(&self, offset: VA, minimum_length: usize) -> Result<String> {
         if offset < self.base_address {
             return Err(PageMapError::NotMapped.into());
@@ -350,6 +376,10 @@ impl AddressSpace<VA> for &AbsoluteAddressSpace {
         (*self).read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: VA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: VA, minimum_length: usize) -> Result<String> {
         (*self).read_ascii(offset, minimum_length)
     }
@@ -373,12 +403,17 @@ pub struct AddressSpaceSlice<'a> {
 
 impl AddressSpace<RVA> for AddressSpaceSlice<'_> {
     fn read_into(&self, offset: RVA, buf: &mut [u8]) -> Result<()> {
-        let offset = self.base_address + offset;
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
         self.inner.read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
+        self.inner.read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
-        let offset = self.base_address + offset;
+        let offset = self.base_address.checked_add(offset).ok_or(PageMapError::NotMapped)?;
         self.inner.read_ascii(offset, minimum_length)
     }
 
@@ -397,11 +432,90 @@ impl AddressSpace<RVA> for &AddressSpaceSlice<'_> {
         (*self).read_into(offset, buf)
     }
 
+    fn read_bytes(&self, offset: RVA, length: usize) -> Result<Vec<u8>> {
+        (*self).read_bytes(offset, length)
+    }
+
     fn read_ascii(&self, offset: RVA, minimum_length: usize) -> Result<String> {
         (*self).read_ascii(offset, minimum_length)
     }
 
     fn slice(&self, offset: RVA) -> Result<AddressSpaceSlice<'_>> {
         (*self).slice(offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        aspace::{AddressSpace, MAX_ASCII_LENGTH},
+        pagemap::PageMapError,
+        rsrc::*,
+    };
+    use anyhow::Result;
+
+    #[test]
+    fn read_near_max_address() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+
+        for offset in [u64::MAX - 3, u64::MAX - 1, u64::MAX] {
+            let err = aspace.relative.read_u32(offset).unwrap_err();
+            assert!(err.is::<PageMapError>());
+
+            let err = aspace.read_u32(offset).unwrap_err();
+            assert!(err.is::<PageMapError>());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn slice_read_past_max_address() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let relative = &pe.module.address_space.relative;
+        assert_eq!(relative.read_u16(0x0)?, 0x5a4d);
+
+        let slice = relative.slice(u64::MAX - 1)?;
+        let err = slice.read_u32(0x4).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        let err = slice.read_ascii(0x4, 1).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_ascii_long_run() -> Result<()> {
+        // .text of cpp1 starts at file offset 0x400 and RVA 0x11000.
+        let mut buf = get_buf(Rsrc::CPP1);
+        assert_eq!(&buf[0x400..0x408], &[0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xe9, 0x36, 0x26]);
+        buf[0x400..0x2400].fill(b'A');
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+
+        let s = aspace.relative.read_ascii(0x11000, 1)?;
+        assert_eq!(s.len(), MAX_ASCII_LENGTH);
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_bytes_huge_length() -> Result<()> {
+        let buf = get_buf(Rsrc::CPP1);
+        let pe = crate::loader::pe::PE::from_bytes(&buf)?;
+        let aspace = &pe.module.address_space;
+        assert_eq!(aspace.relative.read_bytes(0x0, 2)?, b"MZ");
+
+        let err = aspace.relative.read_bytes(0x0, usize::MAX / 2).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        let err = aspace.read_bytes(aspace.base_address, usize::MAX / 2).unwrap_err();
+        assert!(err.is::<PageMapError>());
+
+        Ok(())
     }
 }

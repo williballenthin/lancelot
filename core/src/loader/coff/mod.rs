@@ -3,17 +3,14 @@
 use anyhow::Result;
 use log::{debug, warn};
 use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    unimplemented,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 use crate::{
     arch::Arch,
     aspace::{RelativeAddressSpace, WritableAddressSpace},
     module::{Module, Permissions, Section},
-    util, RVA, VA,
+    util, VA,
 };
 
 #[derive(Error, Debug)]
@@ -87,8 +84,15 @@ const PAGE_SIZE: u64 = 0x1000;
 
 /// translate the given COFF section into a section.
 /// the section should be mapped starting at `vstart`.
-fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Section> {
-    let section_name = String::from_utf8_lossy(section.name_bytes()?).into_owned();
+/// the physical range is clamped to the `file_size` bytes of the file.
+fn load_coff_section(section: &object::read::Section, vstart: VA, file_size: u64) -> Result<Section> {
+    let section_name = match section.name_bytes() {
+        Ok(name) => String::from_utf8_lossy(name).into_owned(),
+        Err(e) => {
+            warn!("coff: section {}: invalid name: {}", section.index().0, e);
+            format!("<section {}>", section.index().0)
+        }
+    };
     let trimmed_name = section_name.trim_end_matches('\u{0}').trim_end();
     let name = trimmed_name
         .split_once('\u{0}')
@@ -112,10 +116,16 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
         panic!("unexpected flags type");
     }
 
-    // virtual address is zero for the sample data i'm working with right
-    // now. since we map the file directly to memory, we don't support virtual
-    // mappings.
-    assert_eq!(section.address(), 0);
+    // object adds the section address to symbol addresses, and relocation
+    // offsets include it, but the loader handles neither.
+    if section.address() != 0 {
+        return Err(COFFError::FormatNotSupported(format!(
+            "section {} has virtual address {:#x}",
+            name,
+            section.address()
+        ))
+        .into());
+    }
 
     let vsize = if section.align() > 1 {
         util::align(section.size(), section.align())
@@ -130,8 +140,8 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
 
     let physical_range = if let Some((start, size)) = section.file_range() {
         std::ops::Range {
-            start,
-            end: start + size,
+            start: start.min(file_size),
+            end:   (start + size).min(file_size),
         }
     } else {
         std::ops::Range { start: 0, end: 0 }
@@ -145,9 +155,19 @@ fn load_coff_section(section: &object::read::Section, vstart: VA) -> Result<Sect
     })
 }
 
-fn load_coff_sections(obj: &object::File, base_address: VA) -> Result<Vec<Section>, anyhow::Error> {
+/// map from the index of a COFF section to the index of its loaded section in
+/// `Module::sections`. sections that are not loaded are not in the map.
+type SectionMap = HashMap<object::SectionIndex, usize>;
+
+fn load_coff_sections(
+    obj: &object::File,
+    base_address: VA,
+    file_size: u64,
+    extern_count: usize,
+) -> Result<(Vec<Section>, SectionMap), anyhow::Error> {
     let mut vstart = base_address;
     let mut sections = Vec::new();
+    let mut section_map = SectionMap::new();
     for section in obj.sections() {
         if let object::SectionFlags::Coff { characteristics } = section.flags() {
             // these sections should be ignored while loading.
@@ -166,10 +186,12 @@ fn load_coff_sections(obj: &object::File, base_address: VA) -> Result<Vec<Sectio
             panic!("unexpected flags type");
         }
 
-        let section = load_coff_section(&section, vstart)?;
+        let index = section.index();
+        let section = load_coff_section(&section, vstart, file_size)?;
 
         vstart = util::align(section.virtual_range.end, PAGE_SIZE);
 
+        section_map.insert(index, sections.len());
         sections.push(section);
     }
 
@@ -179,17 +201,19 @@ fn load_coff_sections(obj: &object::File, base_address: VA) -> Result<Vec<Sectio
         .max()
         .unwrap_or(base_address);
 
+    let undef_size = util::align((extern_count * std::mem::size_of::<u32>()) as u64, PAGE_SIZE).max(PAGE_SIZE);
+
     sections.push(Section {
         physical_range: std::ops::Range { start: 0, end: 0 },
         virtual_range:  std::ops::Range {
             start: max_address,
-            end:   max_address + PAGE_SIZE,
+            end:   max_address + undef_size,
         },
         permissions:    Permissions::R,
         name:           "UNDEF".to_string(),
     });
 
-    Ok(sections)
+    Ok((sections, section_map))
 }
 
 fn load_coff_module(
@@ -204,7 +228,7 @@ fn load_coff_module(
         .max();
 
     let module = if let Some(max_address) = max_address {
-        let mut address_space = RelativeAddressSpace::with_capacity(max_address);
+        let mut address_space = RelativeAddressSpace::with_capacity(max_address - base_address);
 
         for section in sections.iter() {
             let vstart = section.virtual_range.start;
@@ -251,7 +275,7 @@ fn load_coff_module(
     Ok(module)
 }
 
-fn get_coff_symbols(obj: &object::File, module: &Module) -> Symbols {
+fn get_coff_symbols(obj: &object::File, module: &Module, section_map: &SectionMap) -> Symbols {
     let mut symbols: Symbols = Default::default();
 
     if let Some(symtab) = obj.symbol_table() {
@@ -270,18 +294,10 @@ fn get_coff_symbols(obj: &object::File, module: &Module) -> Symbols {
                 }
             };
 
-            let target_section = obj.section_by_index(secindex).expect("invalid section index");
-
-            let mapped_section = match module
-                .sections
-                .iter()
-                .find(|s| s.physical_range.start == target_section.file_range().unwrap_or_default().0)
-            {
-                Some(mapped_section) => mapped_section,
-                None => {
-                    continue;
-                }
+            let Some(&mapped_section) = section_map.get(&secindex) else {
+                continue;
             };
+            let mapped_section = &module.sections[mapped_section];
 
             let address = mapped_section.virtual_range.start + symbol.address();
 
@@ -363,21 +379,17 @@ fn load_coff_extern_section(
     module: &mut Module,
     extern_names: BTreeSet<String>,
 ) -> Result<BTreeMap<String, u64>, anyhow::Error> {
-    let max_address = module
-        .sections
-        .iter()
-        .map(|section| util::align(section.virtual_range.end, PAGE_SIZE))
-        .max();
+    // load_coff_sections places UNDEF after all sections from the file.
+    let Some(undef) = module.sections.last() else {
+        return Err(COFFError::MalformedCOFFFile("no UNDEF section".to_string()).into());
+    };
 
-    let extern_section_size = util::align((extern_names.len() * std::mem::size_of::<u32>()) as u64, PAGE_SIZE);
-    assert!(extern_section_size <= PAGE_SIZE);
-
-    let extern_section_va = max_address.expect("no sections") - PAGE_SIZE;
-    let mut extern_page = [0u8; PAGE_SIZE as usize];
+    let extern_section_va = undef.virtual_range.start;
+    let mut extern_slots = vec![0u8; (undef.virtual_range.end - undef.virtual_range.start) as usize];
     for i in 0..extern_names.len() {
         let entry_offset = i * std::mem::size_of::<u32>();
         let entry_va = extern_section_va + entry_offset as u64;
-        extern_page[entry_offset..entry_offset + std::mem::size_of::<u32>()]
+        extern_slots[entry_offset..entry_offset + std::mem::size_of::<u32>()]
             .copy_from_slice(&(entry_va as u32).to_le_bytes());
     }
 
@@ -385,7 +397,7 @@ fn load_coff_extern_section(
         .address_space
         .relative
         .map
-        .write(extern_section_va - module.address_space.base_address, &extern_page)?;
+        .write(extern_section_va - module.address_space.base_address, &extern_slots)?;
 
     let externs = extern_names
         .into_iter()
@@ -410,14 +422,6 @@ struct Fixup {
     value:   i64,
 }
 
-fn get_section_by_file_rva(module: &Module, rva: RVA) -> Option<&Section> {
-    module.sections.iter().find(|s| s.physical_range.start == rva)
-}
-
-fn get_section_by_coff_section<'a>(module: &'a Module, section: &object::Section) -> Option<&'a Section> {
-    get_section_by_file_rva(module, section.file_range().unwrap_or_default().0)
-}
-
 fn get_section_by_name<'a>(module: &'a Module, name: &str) -> Option<&'a Section> {
     module.sections.iter().find(|s| s.name == name)
 }
@@ -427,22 +431,35 @@ fn get_coff_fixups(
     obj: &object::File,
     symtab: object::SymbolTable,
     externs: &BTreeMap<String, u64>,
+    section_map: &SectionMap,
 ) -> Result<Vec<Fixup>, anyhow::Error> {
     let mut fixups: Vec<Fixup> = Default::default();
     for (i, section) in obj.sections().enumerate() {
-        let Some(current_section) = get_section_by_coff_section(&*module, &section) else {
+        let Some(&current_section) = section_map.get(&section.index()) else {
             continue;
         };
+        let current_section = &module.sections[current_section];
+
+        let section_size = current_section.virtual_range.end - current_section.virtual_range.start;
 
         // reloc_rva: the place that needs to be updated.
         // reloc: the thing to be done at that place.
         for (reloc_rva, reloc) in section.relocations() {
+            if reloc_rva.saturating_add(u64::from(reloc.size() / 8)) > section_size {
+                warn!(
+                    "coff: reloc: {}+{:#x} is outside the section",
+                    current_section.name, reloc_rva
+                );
+                continue;
+            }
+
             // reloc_va: the place that needs to be updated.
             let reloc_va: VA = current_section.virtual_range.start + reloc_rva;
 
             let object::RelocationEncoding::Generic = reloc.encoding() else {
                 // other encodings are not yet supported/tested.
-                unimplemented!("unexpected relocation encoding: {:?}", reloc.encoding());
+                warn!("coff: reloc: unsupported encoding: {:?}", reloc.encoding());
+                continue;
             };
 
             // see LLVM implementation for reference:
@@ -453,7 +470,8 @@ fn get_coff_fixups(
             //    auto Symbol = RelI->getSymbol();
             let object::RelocationTarget::Symbol(symindex @ object::SymbolIndex(_)) = reloc.target() else {
                 // other targets are not yet supported/tested.
-                unimplemented!("unexpected relocation target: {:?}", reloc.target());
+                warn!("coff: reloc: unsupported target: {:?}", reloc.target());
+                continue;
             };
 
             // the name of the symbol that the relocation is referencing.
@@ -483,14 +501,11 @@ fn get_coff_fixups(
                 ) => {
                     // convert from the section index in the relocation
                     // to our module's section.
-                    let Ok(target_section) = obj.section_by_index(secindex) else {
+                    let Some(&target_section) = section_map.get(&secindex) else {
                         warn!("coff: reloc: failed to find section: {:?}", secindex);
                         continue;
                     };
-                    let Some(target_section) = get_section_by_coff_section(&*module, &target_section) else {
-                        warn!("coff: reloc: failed to find section: {:?}", secindex);
-                        continue;
-                    };
+                    let target_section = &module.sections[target_section];
 
                     // we've resolved the section in which the target symbol is found,
                     // so we can apply the fixup by computing the delta between current section and
@@ -506,7 +521,7 @@ fn get_coff_fixups(
                         i,
                         current_section.name,
                         reloc_rva,
-                        symbol.name()?,
+                        symbol.name().unwrap_or("<invalid name>"),
                         target_section.name,
                         target_section.virtual_range.start,
                     );
@@ -591,7 +606,8 @@ fn get_coff_fixups(
                     *extern_ as i64
                 }
                 _ => {
-                    unimplemented!("unsupported symbol: {:?}", symbol);
+                    warn!("coff: reloc: unsupported symbol: {:?}", symbol);
+                    continue;
                 }
             };
 
@@ -645,15 +661,10 @@ fn get_coff_fixups(
                     // this makes me think there might be a bug lurking around.
                     target + reloc.addend()
                 }
-                (object::RelocationKind::Unknown, _) => {
-                    if let object::RelocationFlags::Coff { typ } = reloc.flags() {
-                        warn!("coff: reloc: unsupported kind: COFF({:?})", typ);
-                        continue;
-                    } else {
-                        unimplemented!("relocation kind: {:?}", reloc.kind());
-                    }
+                _ => {
+                    warn!("coff: reloc: unsupported kind: {:?} {:?}", reloc.kind(), reloc.flags());
+                    continue;
                 }
-                _ => unimplemented!("relocation kind: {:?}", reloc.kind()),
             };
 
             match reloc.size() {
@@ -671,7 +682,10 @@ fn get_coff_fixups(
                         value:   resolved_address,
                     });
                 }
-                _ => unimplemented!("relocation size: {}", reloc.size()),
+                _ => {
+                    warn!("coff: reloc: unsupported size: {}", reloc.size());
+                    continue;
+                }
             }
         }
     }
@@ -697,11 +711,12 @@ fn load_coff_relocations(
     module: &mut Module,
     obj: &object::File,
     externs: &BTreeMap<String, u64>,
+    section_map: &SectionMap,
 ) -> Result<(), anyhow::Error> {
     if let Some(symtab) = obj.symbol_table() {
         // we're only able to apply relocations if we can resolve symbols.
 
-        let fixups = get_coff_fixups(module, obj, symtab, externs)?;
+        let fixups = get_coff_fixups(module, obj, symtab, externs, section_map)?;
         apply_coff_fixups(module, fixups)?;
     }
 
@@ -744,17 +759,17 @@ fn load_coff(buf: &[u8]) -> Result<COFF> {
     let base_address = 0x2000_0000u64;
     debug!("coff: base address: {:#x}", base_address);
 
-    let sections = load_coff_sections(&obj, base_address)?;
+    let extern_names = get_coff_extern_names(&obj);
+
+    let (sections, section_map) = load_coff_sections(&obj, base_address, buf.len() as u64, extern_names.len())?;
 
     let mut module = load_coff_module(buf, arch, base_address, sections)?;
 
-    let symbols = get_coff_symbols(&obj, &module);
-
-    let extern_names = get_coff_extern_names(&obj);
+    let symbols = get_coff_symbols(&obj, &module, &section_map);
 
     let externs = load_coff_extern_section(&mut module, extern_names)?;
 
-    load_coff_relocations(&mut module, &obj, &externs)?;
+    load_coff_relocations(&mut module, &obj, &externs, &section_map)?;
 
     debug!("coff: loaded");
     Ok(COFF {
@@ -772,6 +787,211 @@ mod tests {
     use anyhow::Result;
 
     use crate::{arch, aspace::AddressSpace, emu::mmu::PAGE_SIZE, loader::coff::get_section_by_name, rsrc::*};
+
+    #[test]
+    fn section_virtual_address() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+
+        // VirtualAddress of the section header of .text$mn.
+        assert_eq!(&buf[0x110..0x114], &[0x00, 0x00, 0x00, 0x00]);
+        buf[0x110..0x114].copy_from_slice(&[0x00, 0x10, 0x00, 0x00]);
+
+        assert!(crate::loader::coff::COFF::from_bytes(&buf).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_raw_data_past_end_of_file() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+
+        // SizeOfRawData and PointerToRawData of the section header of .text$mn.
+        assert_eq!(&buf[0x114..0x11C], &[0xAE, 0x00, 0x00, 0x00, 0x38, 0x4B, 0x00, 0x00]);
+        buf[0x114..0x118].copy_from_slice(&[0x00, 0x00, 0x10, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+
+        // push ebp; mov ebp, esp; push 0xFFFFFFFF
+        assert_eq!(
+            coff.module.address_space.read_bytes(textmn, 5)?,
+            &[0x55, 0x8B, 0xEC, 0x6A, 0xFF]
+        );
+
+        // the raw data in the file ends 0xC8F bytes into the section.
+        let file_end = textmn + (buf.len() - 0x4B38) as u64;
+        assert!(coff.module.is_in_image(file_end - 1));
+        assert!(!coff.module.is_in_image(file_end));
+        assert_eq!(coff.module.address_space.read_u8(file_end)?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn section_long_name_offset_out_of_range() -> Result<()> {
+        let mut buf = get_buf(Rsrc::POSTDLLMAIN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let ilfixup = get_section_by_name(&coff.module, ".rdata$ilfixup")
+            .unwrap()
+            .virtual_range
+            .clone();
+        let ilfixup_bytes = coff.module.address_space.read_bytes(ilfixup.start, 8)?;
+
+        // Name of the section header of section 13, the first .rdata$ilfixup.
+        assert_eq!(&buf[0x1F4..0x1FC], b"/1034\0\0\0");
+        buf[0x1F4..0x1FC].copy_from_slice(b"/9999999");
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let section = get_section_by_name(&coff.module, "<section 13>").unwrap();
+        assert_eq!(section.virtual_range, ilfixup);
+        assert_eq!(coff.module.address_space.read_bytes(ilfixup.start, 8)?, ilfixup_bytes);
+        assert_ne!(
+            get_section_by_name(&coff.module, ".rdata$ilfixup")
+                .unwrap()
+                .virtual_range,
+            ilfixup
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn symbol_section_number_out_of_range() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert!(coff.symbols.by_name.contains_key("___xd_a"));
+
+        // name and SectionNumber of symbol 14.
+        assert_eq!(&buf[0x530B..0x5313], b"___xd_a\0");
+        assert_eq!(&buf[0x5317..0x5319], &[0x05, 0x00]);
+        buf[0x5317..0x5319].copy_from_slice(&[0xFF, 0x7F]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert!(!coff.symbols.by_name.contains_key("___xd_a"));
+        assert_eq!(
+            coff.symbols
+                .by_name
+                .get("__ehhandler$___dyn_tls_init@12")
+                .unwrap()
+                .address,
+            0x20007000
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn symbol_in_section_with_shared_raw_data() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+
+        // PointerToRawData of the section headers of .CRT$XDA and .CRT$XDZ.
+        assert_eq!(&buf[0xC8..0xCC], &[0x30, 0x4B, 0x00, 0x00]);
+        assert_eq!(&buf[0xF0..0xF4], &[0x34, 0x4B, 0x00, 0x00]);
+        buf[0xF0..0xF4].copy_from_slice(&[0x30, 0x4B, 0x00, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(coff.symbols.by_name.get("___xd_a").unwrap().address, 0x20001000);
+        assert_eq!(coff.symbols.by_name.get("___xd_z").unwrap().address, 0x20002000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reloc_in_skipped_section_with_shared_raw_data() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+        let expected = coff.module.address_space.read_bytes(textmn, 0xAE)?;
+
+        // PointerToRawData of the section headers of the first .text$mn
+        // and of the discardable .debug$S that has relocations.
+        assert_eq!(&buf[0x118..0x11C], &[0x38, 0x4B, 0x00, 0x00]);
+        assert_eq!(&buf[0x230..0x234], &[0x13, 0x4F, 0x00, 0x00]);
+        buf[0x230..0x234].copy_from_slice(&[0x38, 0x4B, 0x00, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(coff.module.address_space.read_bytes(textmn, 0xAE)?, expected);
+
+        Ok(())
+    }
+
+    /// patch a field of the first relocation of .text$mn in tlsdyn.obj, at
+    /// .text$mn+0x6, and check that the loader skips only this relocation.
+    fn assert_first_textmn_reloc_skipped(offset: usize, original: &[u8], patched: &[u8]) -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+        let relocated = coff.module.address_space.read_bytes(textmn + 0x62, 4)?;
+
+        assert_eq!(&buf[offset..offset + original.len()], original);
+        buf[offset..offset + patched.len()].copy_from_slice(patched);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(
+            coff.module.address_space.read_bytes(textmn + 0x6, 4)?,
+            &buf[0x4B38 + 0x6..0x4B38 + 0xA]
+        );
+        assert_eq!(coff.module.address_space.read_bytes(textmn + 0x62, 4)?, relocated);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reloc_to_absolute_symbol() -> Result<()> {
+        // SymbolTableIndex of the first relocation of .text$mn.
+        // symbol 0 is @comp.id, an absolute symbol.
+        assert_first_textmn_reloc_skipped(0x4BEA, &[0x2F, 0x00, 0x00, 0x00], &[0x00, 0x00, 0x00, 0x00])
+    }
+
+    #[test]
+    fn reloc_section_index() -> Result<()> {
+        // Type of the first relocation of .text$mn.
+        // IMAGE_REL_I386_DIR32 to IMAGE_REL_I386_SECTION.
+        assert_first_textmn_reloc_skipped(0x4BEE, &[0x06, 0x00], &[0x0A, 0x00])
+    }
+
+    #[test]
+    fn reloc_16_bit() -> Result<()> {
+        // Type of the first relocation of .text$mn.
+        // IMAGE_REL_I386_DIR32 to IMAGE_REL_I386_DIR16.
+        assert_first_textmn_reloc_skipped(0x4BEE, &[0x06, 0x00], &[0x01, 0x00])
+    }
+
+    #[test]
+    fn reloc_outside_section() -> Result<()> {
+        let mut buf = get_buf(Rsrc::TLSDYN);
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        let textmn = get_section_by_name(&coff.module, ".text$mn")
+            .unwrap()
+            .virtual_range
+            .start;
+        let gfids = get_section_by_name(&coff.module, ".gfids$y")
+            .unwrap()
+            .virtual_range
+            .start;
+        assert_eq!(gfids, textmn + 0x3000);
+        let gfids_bytes = coff.module.address_space.read_bytes(gfids, 8)?;
+        let relocated = coff.module.address_space.read_bytes(textmn + 0x62, 4)?;
+
+        // VirtualAddress of the first relocation of .text$mn, a section of 0xAE bytes.
+        assert_eq!(&buf[0x4BE6..0x4BEA], &[0x06, 0x00, 0x00, 0x00]);
+        buf[0x4BE6..0x4BEA].copy_from_slice(&[0x00, 0x30, 0x00, 0x00]);
+
+        let coff = crate::loader::coff::COFF::from_bytes(&buf)?;
+        assert_eq!(coff.module.address_space.read_bytes(gfids, 8)?, gfids_bytes);
+        assert_eq!(coff.module.address_space.read_bytes(textmn + 0x62, 4)?, relocated);
+
+        Ok(())
+    }
 
     #[test]
     fn base_address() -> Result<()> {

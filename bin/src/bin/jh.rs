@@ -2,12 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     ops::Not,
 };
 
 use anyhow::Result;
 use log::{debug, error, warn};
+use object::read::archive::ArchiveFile;
 use serde_json::json;
 
 use lancelot::{
@@ -88,13 +88,13 @@ fn extract_insn_features(
                 continue;
             }
 
-            let n = match &op.kind {
-                dis::DecodedOperandKind::Imm(imm) => imm.value,
+            let (n, address) = match &op.kind {
+                dis::DecodedOperandKind::Imm(imm) => (imm.value, dis::get_immediate_value(insn, imm)),
                 // maybe also consider: dis::DecodedOperandKind::Mem(mem) => {
                 _ => continue,
             };
 
-            if ws.module().probe_va(n, Permissions::R) {
+            if ws.module().probe_va(address, Permissions::R) {
                 // this is a valid address, so assume its not a constant.
                 continue;
             }
@@ -441,17 +441,17 @@ fn _main() -> Result<()> {
     } else if buf.starts_with(b"!<arch>\n") {
         // archive file
 
-        let mut ar = ar::Archive::new(buf.as_slice());
-        while let Some(entry_result) = ar.next_entry() {
-            let mut entry = match entry_result {
-                Ok(entry) => entry,
+        let ar = ArchiveFile::parse(buf.as_slice())?;
+        for member in ar.members() {
+            let member = match member {
+                Ok(member) => member,
                 Err(e) => {
                     warn!("failed to read archive entry: {:?}", e);
                     continue;
                 }
             };
 
-            let Ok(path) = String::from_utf8(entry.header().identifier().to_vec()) else {
+            let Ok(path) = std::str::from_utf8(member.name()) else {
                 continue;
             };
 
@@ -459,10 +459,15 @@ fn _main() -> Result<()> {
             let path = path.replace('\\', "/");
             debug!("ar: path: {}", path);
 
-            let mut sbuf = Vec::with_capacity(entry.header().size() as usize);
-            entry.read_to_end(&mut sbuf)?;
+            let sbuf = match member.data(buf.as_slice()) {
+                Ok(sbuf) => sbuf,
+                Err(e) => {
+                    warn!("failed to read archive entry: {}: {:?}", path, e);
+                    continue;
+                }
+            };
 
-            let features = match extract_buf_features(config.clone(), &sbuf) {
+            let features = match extract_buf_features(config.clone(), sbuf) {
                 Ok(features) => features,
                 Err(e) => {
                     // MS may embed some files with COFF magic/machine == 00 00
@@ -494,7 +499,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use log::debug;
     use std::path::PathBuf;
 
     use super::*;
@@ -517,33 +521,22 @@ mod tests {
     }
 
     fn ar_first_entry(buf: &[u8]) -> Result<Vec<u8>> {
-        let mut ar = ar::Archive::new(buf);
-        loop {
-            let mut entry = ar.next_entry().unwrap().unwrap();
-
-            let path = String::from_utf8(entry.header().identifier().to_vec()).unwrap();
-            let path = path.replace('\\', "/");
-            debug!("ar: path: {}", path);
-
-            let mut sbuf = Vec::with_capacity(entry.header().size() as usize);
-            entry.read_to_end(&mut sbuf)?;
-
+        for member in ArchiveFile::parse(buf)?.members() {
+            let sbuf = member?.data(buf)?;
             if &sbuf[..2] == b"\x00\x00" {
                 continue;
             }
-            return Ok(sbuf);
+            return Ok(sbuf.to_vec());
         }
+        Err(anyhow::anyhow!("archive has no COFF entry"))
     }
 
     fn ar_entry(buf: &[u8], suffix: &str) -> Result<Vec<u8>> {
-        let mut ar = ar::Archive::new(buf);
-        while let Some(entry) = ar.next_entry() {
-            let mut entry = entry?;
-            let path = String::from_utf8(entry.header().identifier().to_vec())?.replace('\\', "/");
+        for member in ArchiveFile::parse(buf)?.members() {
+            let member = member?;
+            let path = std::str::from_utf8(member.name())?.replace('\\', "/");
             if path.ends_with(suffix) {
-                let mut sbuf = Vec::with_capacity(entry.header().size() as usize);
-                entry.read_to_end(&mut sbuf)?;
-                return Ok(sbuf);
+                return Ok(member.data(buf)?.to_vec());
             }
         }
         Err(anyhow::anyhow!("archive entry not found: {}", suffix))

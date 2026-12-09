@@ -76,7 +76,7 @@ fn guess_reference_target(
                         }
                         dis::DecodedOperandKind::Imm(_) => {
                             if insn.raw.imm[j].offset == i as u8 {
-                                if let Ok(target) = insn.calc_absolute_address(candidate_insn_va, op) {
+                                if let Some(target) = dis::get_relative_target(candidate_insn_va, &insn, op) {
                                     if module.probe_va(target, perms) {
                                         return Some(target);
                                     }
@@ -276,7 +276,33 @@ pub fn match_flirt(
 mod tests {
     use anyhow::Result;
 
-    use crate::rsrc::*;
+    use crate::{
+        analysis::{dis, flirt::guess_reference_target},
+        arch::Arch,
+        module::{Permissions, Section},
+        rsrc::*,
+        test::*,
+    };
+
+    #[test]
+    fn reference_target_relative_wraps() -> Result<()> {
+        // FFFFF000: e9 fb 0f 00 00    jmp 0x0
+        let mut module = load_shellcode_at(Arch::X32, b"\xE9\xFB\x0F\x00\x00", 0xFFFFF000);
+        module.sections.push(Section {
+            name:           "low".to_string(),
+            permissions:    Permissions::RWX,
+            physical_range: 0x0..0x0,
+            virtual_range:  0x0..0x1000,
+        });
+        let decoder = dis::get_disassembler(&module)?;
+
+        assert_eq!(
+            guess_reference_target(&module, &decoder, 0xFFFFF000, 1, Permissions::X),
+            Some(0x0)
+        );
+
+        Ok(())
+    }
 
     /// a PE with a `.text` section with `VirtualSize == 0` used to panic
     /// during FLIRT matching, because no mapped section contained the

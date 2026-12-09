@@ -7,8 +7,6 @@ use log::{debug, error};
 use regex::bytes::Regex;
 use thiserror::Error;
 
-use crate::VA;
-
 #[derive(Debug, Error)]
 pub enum UtilError {
     #[error("insufficient file access")]
@@ -69,12 +67,13 @@ pub fn i64_u64(i: i64) -> u64 {
 ///
 /// # Panics
 ///
-///   - Base `b` must be at least `2`.
+///   - Base `b` must not be `0`.
 ///
 /// # Examples
 ///
 /// ```
 /// use lancelot::util::*;
+/// assert_eq!(align(3, 1), 3);
 /// assert_eq!(align(0, 2), 0);
 /// assert_eq!(align(1, 2), 2);
 /// assert_eq!(align(2, 2), 2);
@@ -82,8 +81,8 @@ pub fn i64_u64(i: i64) -> u64 {
 /// assert_eq!(align(4, 2), 4);
 /// ```
 pub fn align(i: u64, b: u64) -> u64 {
-    if b < 2 {
-        panic!("base `b` must be at least: 2");
+    if b == 0 {
+        panic!("base `b` must not be 0");
     }
     let rem = i % b;
     if rem == 0 {
@@ -244,17 +243,4 @@ pub fn find_unicode_strings(buf: &[u8]) -> impl Iterator<Item = (Range<usize>, S
             s,
         )
     })
-}
-
-pub fn va_add_signed(va: VA, rva: i64) -> Option<VA> {
-    if rva >= 0 {
-        va.checked_add(rva as u64)
-    } else if i64::abs(rva) as u64 > va {
-        // this would overflow, which:
-        //  1. we don't expect, and
-        //  2. we can't handle
-        None
-    } else {
-        Some(va - i64::abs(rva) as u64)
-    }
 }
