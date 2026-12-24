@@ -56,7 +56,7 @@ impl<T: Default + Copy> Default for Page<T> {
 /// Lookups should be quick, as they boil down to just a couple dereferences.
 #[derive(Clone)]
 pub struct PageMap<T: Default + Copy> {
-    pages: Vec<Option<Page<T>>>,
+    pages: Vec<Option<Box<Page<T>>>>,
 }
 
 impl<T: Default + Copy> PageMap<T> {
@@ -92,9 +92,24 @@ impl<T: Default + Copy> PageMap<T> {
             return Err(PageMapError::NotMapped.into());
         }
 
-        self.pages[page(rva)] = Some(Page::new(items));
+        self.pages[page(rva)] = Some(Box::new(Page::new(items)));
 
         Ok(())
+    }
+
+    /// fetch a mutable reference to the entire page containing `rva`.
+    ///
+    /// error if `rva` is not mapped.
+    pub(crate) fn page_mut(&mut self, rva: RVA) -> Result<&mut [T; PAGE_SIZE]> {
+        let idx = page(rva);
+        if idx >= self.pages.len() {
+            return Err(PageMapError::NotMapped.into());
+        }
+
+        match self.pages[idx].as_deref_mut() {
+            Some(page) => Ok(&mut page.elements),
+            None => Err(PageMapError::NotMapped.into()),
+        }
     }
 
     /// map the given items at the given address.
@@ -134,7 +149,15 @@ impl<T: Default + Copy> PageMap<T> {
         if !size.is_multiple_of(PAGE_SIZE) {
             panic!("invalid map buffer size");
         }
-        self.write(rva, &vec![Default::default(); size])
+        let start_page = page(rva);
+        let page_count = size / PAGE_SIZE;
+        if page_count > 0 && start_page + page_count > self.pages.len() {
+            return Err(PageMapError::NotMapped.into());
+        }
+        for i in 0..page_count {
+            self.pages[start_page + i] = Some(Box::default());
+        }
+        Ok(())
     }
 
     /// map the given items at the given address, padding with the default value
@@ -162,8 +185,8 @@ impl<T: Default + Copy> PageMap<T> {
 
         let empty_count = PAGE_SIZE - page_offset(items.len() as u64);
         let mut padded_items = Vec::with_capacity(items.len() + empty_count);
-        padded_items.extend(items);
-        padded_items.extend(&vec![Default::default(); empty_count]);
+        padded_items.extend_from_slice(items);
+        padded_items.resize(items.len() + empty_count, Default::default());
 
         self.write(rva, &padded_items)
     }

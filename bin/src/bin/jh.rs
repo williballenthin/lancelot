@@ -2,13 +2,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{BufWriter, Read, Write},
     ops::Not,
 };
 
 use anyhow::Result;
 use log::{debug, error, warn};
-use serde_json::json;
+use rayon::prelude::*;
+use serde::Serialize;
 
 use lancelot::{
     analysis::dis::{self, get_first_operand, get_operand_xref},
@@ -72,13 +73,14 @@ fn extract_insn_features(
     ws: &dyn lancelot::workspace::Workspace,
     insn: &dis::DecodedInstruction,
     va: VA,
+    strings_only: bool,
 ) -> Result<Features> {
     let mut strings: BTreeSet<String> = Default::default();
     let mut numbers: BTreeSet<u64> = Default::default();
     let mut apis: BTreeSet<String> = Default::default();
 
     // numbers
-    {
+    if !strings_only {
         for op in dis::get_operands(insn) {
             if is_jump(insn) {
                 continue;
@@ -192,7 +194,7 @@ fn extract_insn_features(
     }
 
     // APIs
-    {
+    if !strings_only {
         // JMP for tail calls
         if matches!(insn.mnemonic, dis::zydis::Mnemonic::CALL | dis::zydis::Mnemonic::JMP) {
             for op in dis::get_operands(insn).take(1) {
@@ -239,15 +241,18 @@ fn extract_insn_features(
     Ok(Features { strings, numbers, apis })
 }
 
-fn extract_function_features(ws: &dyn lancelot::workspace::Workspace, va: VA) -> Result<Features> {
+fn extract_function_features(
+    ws: &dyn lancelot::workspace::Workspace,
+    decoder: &dis::zydis::Decoder,
+    va: VA,
+    strings_only: bool,
+) -> Result<Features> {
     let mut strings: BTreeSet<String> = Default::default();
     let mut numbers: BTreeSet<u64> = Default::default();
     let mut apis: BTreeSet<String> = Default::default();
 
     let mut blocks = ws.cfg().get_reachable_blocks(va).collect::<Vec<_>>();
     blocks.sort_unstable_by_key(|&bb| bb.address);
-
-    let decoder = dis::get_disassembler(ws.module()).unwrap();
 
     for bb in blocks.into_iter() {
         // need to over-read the bb buffer, to account for the final instructions.
@@ -256,7 +261,7 @@ fn extract_function_features(ws: &dyn lancelot::workspace::Workspace, va: VA) ->
             .address_space
             .read_bytes(bb.address, bb.length as usize + 0x10)?;
 
-        for (offset, insn) in dis::linear_disassemble(&decoder, &buf) {
+        for (offset, insn) in dis::linear_disassemble(decoder, &buf) {
             // because we over-read the bb buffer,
             // discard the instructions found after it.
             if offset >= bb.length as usize {
@@ -266,7 +271,7 @@ fn extract_function_features(ws: &dyn lancelot::workspace::Workspace, va: VA) ->
             if let Ok(Some(insn)) = insn {
                 let va = bb.address + offset as RVA;
 
-                let ifeatures = extract_insn_features(ws, &insn, va)?;
+                let ifeatures = extract_insn_features(ws, &insn, va, strings_only)?;
 
                 strings.extend(ifeatures.strings);
                 numbers.extend(ifeatures.numbers);
@@ -288,7 +293,11 @@ struct FunctionDescriptor {
 
 type FunctionsFeatures = BTreeMap<VA, FunctionDescriptor>;
 
-fn extract_workspace_features(ws: &dyn lancelot::workspace::Workspace) -> Result<FunctionsFeatures> {
+fn extract_workspace_features(
+    ws: &dyn lancelot::workspace::Workspace,
+    strings_only: bool,
+) -> Result<FunctionsFeatures> {
+    let decoder = dis::get_disassembler(ws.module())?;
     let descriptors = ws
         .analysis()
         .functions
@@ -300,7 +309,7 @@ fn extract_workspace_features(ws: &dyn lancelot::workspace::Workspace) -> Result
 
             let name = ws.analysis().names.names_by_address.get(&va)?;
 
-            let Ok(features) = extract_function_features(ws, va) else {
+            let Ok(features) = extract_function_features(ws, &decoder, va, strings_only) else {
                 return None;
             };
 
@@ -318,9 +327,18 @@ fn extract_workspace_features(ws: &dyn lancelot::workspace::Workspace) -> Result
     Ok(descriptors)
 }
 
+#[cfg(test)]
 fn extract_buf_features(config: Box<dyn Configuration>, buf: &[u8]) -> Result<FunctionsFeatures> {
+    extract_buf_features_with_options(config, buf, false)
+}
+
+fn extract_buf_features_with_options(
+    config: Box<dyn Configuration>,
+    buf: &[u8],
+    strings_only: bool,
+) -> Result<FunctionsFeatures> {
     let ws = workspace_from_bytes(config, buf)?;
-    extract_workspace_features(&*ws)
+    extract_workspace_features(&*ws, strings_only)
 }
 
 struct BuildSettings {
@@ -331,7 +349,45 @@ struct BuildSettings {
     profile:  String,
 }
 
-fn output_functions_features<W: std::io::Write>(
+#[derive(Serialize)]
+struct FeatureRow<'a> {
+    triplet:  &'a str,
+    compiler: &'a str,
+    library:  &'a str,
+    version:  &'a str,
+    profile:  &'a str,
+    path:     &'a str,
+    function: &'a str,
+    #[serde(rename = "type")]
+    kind:     &'a str,
+    value:    &'a str,
+}
+
+fn write_feature_row<W: Write>(
+    writer: &mut W,
+    build: &BuildSettings,
+    path: &str,
+    function: &str,
+    kind: &str,
+    value: &str,
+) -> Result<()> {
+    let row = FeatureRow {
+        triplet: &build.triplet,
+        compiler: &build.compiler,
+        library: &build.library,
+        version: &build.version,
+        profile: &build.profile,
+        path,
+        function,
+        kind,
+        value,
+    };
+    serde_json::to_writer(&mut *writer, &row)?;
+    writer.write_all(b"\n")?;
+    Ok(())
+}
+
+fn output_functions_features<W: Write>(
     build: &BuildSettings,
     path: &str,
     features: &FunctionsFeatures,
@@ -339,57 +395,16 @@ fn output_functions_features<W: std::io::Write>(
 ) -> Result<()> {
     for desc in features.values() {
         for v in desc.features.numbers.iter() {
-            writeln!(
-                writer,
-                "{}",
-                json!({
-                    "triplet": build.triplet,
-                    "compiler": build.compiler,
-                    "library": build.library,
-                    "version": build.version,
-                    "profile": build.profile,
-                    "path": path,
-                    "function": desc.name,
-                    "type": "number",
-                    "value": format!("0x{:08x}", v),
-                })
-            )?;
+            let formatted = format!("0x{:08x}", v);
+            write_feature_row(writer, build, path, &desc.name, "number", &formatted)?;
         }
 
         for v in desc.features.apis.iter() {
-            writeln!(
-                writer,
-                "{}",
-                json!({
-                    "triplet": build.triplet,
-                    "compiler": build.compiler,
-                    "library": build.library,
-                    "version": build.version,
-                    "profile": build.profile,
-                    "path": path,
-                    "function": desc.name,
-                    "type": "api",
-                    "value": v,
-                })
-            )?;
+            write_feature_row(writer, build, path, &desc.name, "api", v)?;
         }
 
         for v in desc.features.strings.iter() {
-            writeln!(
-                writer,
-                "{}",
-                json!({
-                    "triplet": build.triplet,
-                    "compiler": build.compiler,
-                    "library": build.library,
-                    "version": build.version,
-                    "profile": build.profile,
-                    "path": path,
-                    "function": desc.name,
-                    "type": "string",
-                    "value": v,
-                })
-            )?;
+            write_feature_row(writer, build, path, &desc.name, "string", v)?;
         }
     }
 
@@ -402,6 +417,12 @@ fn _main() -> Result<()> {
     let matches = lancelot_bin::cli::add_common_args(clap::Command::new("jh"))
         .author("Willi Ballenthin <william.ballenthin@mandiant.com>")
         .about("extract interesting features from functions")
+        .arg(
+            clap::Arg::new("strings-only")
+                .long("strings-only")
+                .action(clap::ArgAction::SetTrue)
+                .help("only extract and emit string features"),
+        )
         .arg(clap::Arg::new("triplet").required(true).index(1))
         .arg(clap::Arg::new("compiler").required(true).index(2))
         .arg(clap::Arg::new("library").required(true).index(3))
@@ -418,6 +439,7 @@ fn _main() -> Result<()> {
     // ignore warnings like: workspace: unknown file format: magic: 00 00
     lancelot_bin::cli::configure_logging(&matches, &["lancelot::workspace"]);
 
+    let strings_only = matches.get_flag("strings-only");
     let build = BuildSettings {
         triplet:  matches.get_one::<String>("triplet").unwrap().to_string(),
         compiler: matches.get_one::<String>("compiler").unwrap().to_string(),
@@ -426,21 +448,23 @@ fn _main() -> Result<()> {
         profile:  matches.get_one::<String>("profile").unwrap().to_string(),
     };
 
-    let config = empty();
-
     let filename = matches.get_one::<String>("input").unwrap();
 
     let buf = util::read_file(filename)?;
 
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+
     if buf.starts_with(b"MZ") || buf.starts_with(&[0x64, 0x86]) {
         // PE or COFF
 
-        let features = extract_buf_features(config.clone(), &buf)?;
+        let features = extract_buf_features_with_options(empty(), &buf, strings_only)?;
 
-        output_functions_features(&build, "/", &features, &mut std::io::stdout())?;
+        output_functions_features(&build, "/", &features, &mut writer)?;
     } else if buf.starts_with(b"!<arch>\n") {
         // archive file
 
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         let mut ar = ar::Archive::new(buf.as_slice());
         while let Some(entry_result) = ar.next_entry() {
             let mut entry = match entry_result {
@@ -461,24 +485,37 @@ fn _main() -> Result<()> {
 
             let mut sbuf = Vec::with_capacity(entry.header().size() as usize);
             entry.read_to_end(&mut sbuf)?;
+            entries.push((path, sbuf));
+        }
 
-            let features = match extract_buf_features(config.clone(), &sbuf) {
-                Ok(features) => features,
-                Err(e) => {
-                    // MS may embed some files with COFF magic/machine == 00 00
-                    // such as in libcmt.lib.
-                    // object::coff doesn't parse these, so we skip them.
-                    debug!("failed to extract features: {}: {}", path, e);
-                    continue;
-                }
-            };
+        // Analyze archive members in parallel while preserving archive order for output.
+        let results: Vec<(String, Option<FunctionsFeatures>)> = entries
+            .into_par_iter()
+            .map(|(path, sbuf)| {
+                let features = match extract_buf_features_with_options(empty(), &sbuf, strings_only) {
+                    Ok(features) => Some(features),
+                    Err(e) => {
+                        // MS may embed some files with COFF magic/machine == 00 00
+                        // such as in libcmt.lib.
+                        // object::coff doesn't parse these, so we skip them.
+                        debug!("failed to extract features: {}: {}", path, e);
+                        None
+                    }
+                };
+                (path, features)
+            })
+            .collect();
 
-            output_functions_features(&build, &path, &features, &mut std::io::stdout())?;
+        for (path, features) in results {
+            if let Some(features) = features {
+                output_functions_features(&build, &path, &features, &mut writer)?;
+            }
         }
     } else {
         return Err(anyhow::anyhow!("unrecognized file format"));
     }
 
+    writer.flush()?;
     Ok(())
 }
 
@@ -761,6 +798,23 @@ mod tests {
 
         let second: serde_json::Value = serde_json::from_str(lines[1])?;
         assert_eq!(second["value"].as_str().unwrap(), "line\nbreak");
+
+        Ok(())
+    }
+
+    #[test]
+    fn strings_only_skips_numbers_and_apis() -> Result<()> {
+        let buf = get_buf("altsvc.c.obj");
+        let full = extract_buf_features_with_options(lancelot::workspace::config::empty(), &buf, false)?;
+        let only = extract_buf_features_with_options(lancelot::workspace::config::empty(), &buf, true)?;
+
+        assert_eq!(full.len(), only.len());
+        for (va, full_desc) in &full {
+            let only_desc = &only[va];
+            assert_eq!(full_desc.features.strings, only_desc.features.strings);
+            assert!(only_desc.features.numbers.is_empty());
+            assert!(only_desc.features.apis.is_empty());
+        }
 
         Ok(())
     }
