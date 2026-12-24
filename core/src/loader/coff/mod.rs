@@ -4,7 +4,7 @@ use anyhow::Result;
 use log::{debug, warn};
 use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     unimplemented,
 };
 use thiserror::Error;
@@ -204,7 +204,7 @@ fn load_coff_module(
         .max();
 
     let module = if let Some(max_address) = max_address {
-        let mut address_space = RelativeAddressSpace::with_capacity(max_address);
+        let mut address_space = RelativeAddressSpace::with_capacity(max_address - base_address);
 
         for section in sections.iter() {
             let vstart = section.virtual_range.start;
@@ -253,6 +253,7 @@ fn load_coff_module(
 
 fn get_coff_symbols(obj: &object::File, module: &Module) -> Symbols {
     let mut symbols: Symbols = Default::default();
+    let sections_by_file_rva = index_sections_by_file_rva(module);
 
     if let Some(symtab) = obj.symbol_table() {
         for symbol in symtab.symbols() {
@@ -272,11 +273,7 @@ fn get_coff_symbols(obj: &object::File, module: &Module) -> Symbols {
 
             let target_section = obj.section_by_index(secindex).expect("invalid section index");
 
-            let mapped_section = match module
-                .sections
-                .iter()
-                .find(|s| s.physical_range.start == target_section.file_range().unwrap_or_default().0)
-            {
+            let mapped_section = match sections_by_file_rva.get(&target_section.file_range().unwrap_or_default().0) {
                 Some(mapped_section) => mapped_section,
                 None => {
                     continue;
@@ -410,27 +407,38 @@ struct Fixup {
     value:   i64,
 }
 
-fn get_section_by_file_rva(module: &Module, rva: RVA) -> Option<&Section> {
-    module.sections.iter().find(|s| s.physical_range.start == rva)
+fn index_sections_by_file_rva(module: &Module) -> HashMap<RVA, &Section> {
+    let mut map = HashMap::with_capacity(module.sections.len());
+    for section in module.sections.iter() {
+        map.entry(section.physical_range.start).or_insert(section);
+    }
+    map
 }
 
-fn get_section_by_coff_section<'a>(module: &'a Module, section: &object::Section) -> Option<&'a Section> {
-    get_section_by_file_rva(module, section.file_range().unwrap_or_default().0)
+fn index_sections_by_name(module: &Module) -> HashMap<&str, &Section> {
+    let mut map = HashMap::with_capacity(module.sections.len());
+    for section in module.sections.iter() {
+        map.entry(section.name.as_str()).or_insert(section);
+    }
+    map
 }
 
+#[cfg(test)]
 fn get_section_by_name<'a>(module: &'a Module, name: &str) -> Option<&'a Section> {
     module.sections.iter().find(|s| s.name == name)
 }
 
 fn get_coff_fixups(
-    module: &mut Module,
+    module: &Module,
     obj: &object::File,
     symtab: object::SymbolTable,
     externs: &BTreeMap<String, u64>,
 ) -> Result<Vec<Fixup>, anyhow::Error> {
+    let sections_by_file_rva = index_sections_by_file_rva(module);
+    let sections_by_name = index_sections_by_name(module);
     let mut fixups: Vec<Fixup> = Default::default();
     for (i, section) in obj.sections().enumerate() {
-        let Some(current_section) = get_section_by_coff_section(&*module, &section) else {
+        let Some(current_section) = sections_by_file_rva.get(&section.file_range().unwrap_or_default().0) else {
             continue;
         };
 
@@ -487,7 +495,9 @@ fn get_coff_fixups(
                         warn!("coff: reloc: failed to find section: {:?}", secindex);
                         continue;
                     };
-                    let Some(target_section) = get_section_by_coff_section(&*module, &target_section) else {
+                    let Some(target_section) =
+                        sections_by_file_rva.get(&target_section.file_range().unwrap_or_default().0)
+                    else {
                         warn!("coff: reloc: failed to find section: {:?}", secindex);
                         continue;
                     };
@@ -545,7 +555,7 @@ fn get_coff_fixups(
                         continue;
                     };
 
-                    if let Some(target_section) = get_section_by_name(module, name) {
+                    if let Some(target_section) = sections_by_name.get(name) {
                         debug!(
                             "coff: reloc: sections[{}]: {}+0x{:02x} -> {} (section, 0x{:08x})",
                             i, current_section.name, reloc_rva, name, target_section.virtual_range.start,

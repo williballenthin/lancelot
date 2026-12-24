@@ -205,54 +205,23 @@ impl WritableAddressSpace<RVA> for RelativeAddressSpace {
         if page_address(addr) != page_address(end_addr) && !is_page_aligned(end_addr) {
             // uncommon case: split write across two pages
             // guaranteed to only be two pages due to size assertion above.
-            let write_size: usize = buf.len();
-            let page_offset = page_offset(addr);
-            let first_size = PAGE_SIZE - page_offset;
-            let second_size = write_size - first_size;
-
-            // first page
-            {
-                // get the existing page
-                let mut page = [0u8; PAGE_SIZE];
-                self.map.slice_into(page_address(addr), &mut page[..])?;
-
-                // update the page
-                // changes will be until the end of the page (and overflow into next page)
-                let dst = &mut page[page_offset..];
-                dst.copy_from_slice(&buf[0..first_size]);
-
-                // write back
-                self.map.write(page_address(addr), &page)?;
+            let first_page_addr = page_address(addr);
+            let second_page_addr = first_page_addr + PAGE_SIZE as u64;
+            if !self.map.probe(first_page_addr) || !self.map.probe(second_page_addr) {
+                return Err(PageMapError::NotMapped.into());
             }
 
-            // second page
-            {
-                // get the existing page
-                let mut page = [0u8; PAGE_SIZE];
-                self.map
-                    .slice_into(page_address(addr) + PAGE_SIZE as u64, &mut page[..])?;
+            let offset = page_offset(addr);
+            let first_size = PAGE_SIZE - offset;
+            let second_size = buf.len() - first_size;
 
-                // update the page
-                // changes will be from page address 0, because it overflows from prior page.
-                let dst = &mut page[0..second_size];
-                dst.copy_from_slice(&buf[first_size..]);
-
-                // write back
-                self.map.write(page_address(addr) + PAGE_SIZE as u64, &page)?;
-            }
+            self.map.page_mut(first_page_addr)?[offset..].copy_from_slice(&buf[0..first_size]);
+            self.map.page_mut(second_page_addr)?[0..second_size].copy_from_slice(&buf[first_size..]);
         } else {
             // common case: all data in single page
-
-            // get the existing page
-            let mut page = [0u8; PAGE_SIZE];
-            self.map.slice_into(page_address(addr), &mut page[..])?;
-
-            // update the page
-            let dst = &mut page[page_offset(addr)..page_offset(addr) + buf.len()];
-            dst.copy_from_slice(buf);
-
-            // write back
-            self.map.write(page_address(addr), &page)?;
+            let offset = page_offset(addr);
+            let page = self.map.page_mut(page_address(addr))?;
+            page[offset..offset + buf.len()].copy_from_slice(buf);
         }
 
         Ok(())

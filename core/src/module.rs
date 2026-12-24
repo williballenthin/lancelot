@@ -97,9 +97,22 @@ impl Module {
     }
 
     pub fn probe_va(&self, offset: VA, perm: Permissions) -> bool {
-        self.sections
-            .iter()
-            .any(|section| section.virtual_range.contains(&offset) && section.permissions.intersects(perm))
+        if self.sections.len() <= 32 {
+            return self
+                .sections
+                .iter()
+                .any(|section| section.virtual_range.contains(&offset) && section.permissions.intersects(perm));
+        }
+
+        // Large section tables (e.g. COFF object files with thousands of COMDAT sections)
+        // are laid out in non-overlapping ascending virtual_range order.
+        let idx = self.sections.partition_point(|s| s.virtual_range.start <= offset);
+        if idx > 0 {
+            let section = &self.sections[idx - 1];
+            section.virtual_range.contains(&offset) && section.permissions.intersects(perm)
+        } else {
+            false
+        }
     }
 
     pub fn probe_rva(&self, offset: RVA, perm: Permissions) -> bool {
@@ -112,10 +125,21 @@ impl Module {
     /// This is false for the part of a section past its raw data,
     /// such as uninitialized data or the region that UPX unpacks into.
     pub fn is_in_image(&self, offset: VA) -> bool {
-        self.sections.iter().any(|section| {
+        if self.sections.len() <= 32 {
+            return self.sections.iter().any(|section| {
+                section.virtual_range.contains(&offset)
+                    && offset - section.virtual_range.start < section.physical_range.end - section.physical_range.start
+            });
+        }
+
+        let idx = self.sections.partition_point(|s| s.virtual_range.start <= offset);
+        if idx > 0 {
+            let section = &self.sections[idx - 1];
             section.virtual_range.contains(&offset)
                 && offset - section.virtual_range.start < section.physical_range.end - section.physical_range.start
-        })
+        } else {
+            false
+        }
     }
 
     pub fn file_offset(&self, va: VA) -> Result<usize> {
@@ -136,5 +160,46 @@ impl Module {
                 sec.virtual_range.start + section_offset
             })
             .ok_or_else(|| NotMapped.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aspace::RelativeAddressSpace;
+
+    #[test]
+    fn probe_and_is_in_image_many_sections() {
+        let base: VA = 0x2000_0000;
+        let sections: Vec<Section> = (0..64u64)
+            .map(|i| {
+                let start = base + i * 0x2000;
+                Section {
+                    physical_range: (i * 0x1000)..(i * 0x1000 + 0x800),
+                    virtual_range:  start..(start + 0x1000),
+                    permissions:    if i % 2 == 0 { Permissions::RX } else { Permissions::R },
+                    name:           format!(".sec{}", i),
+                }
+            })
+            .collect();
+
+        let module = Module {
+            arch: Arch::X64,
+            sections,
+            address_space: RelativeAddressSpace::with_capacity(0x1000).into_absolute(base).unwrap(),
+        };
+
+        assert!(!module.probe_va(base - 1, Permissions::R));
+        assert!(module.probe_va(base, Permissions::X));
+        assert!(!module.probe_va(base + 0x2000, Permissions::X));
+        assert!(module.probe_va(base + 0x2000, Permissions::R));
+        assert!(!module.probe_va(base + 0x1500, Permissions::R));
+        assert!(module.probe_va(base + 63 * 0x2000 + 0x7FF, Permissions::R));
+        assert!(!module.probe_va(base + 64 * 0x2000, Permissions::R));
+
+        assert!(module.is_in_image(base + 0x7FF));
+        assert!(!module.is_in_image(base + 0x800));
+        assert!(module.is_in_image(base + 63 * 0x2000 + 0x7FF));
+        assert!(!module.is_in_image(base + 63 * 0x2000 + 0x800));
     }
 }
